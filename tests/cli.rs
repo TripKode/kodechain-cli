@@ -67,6 +67,7 @@ fn wallet_new_offline() {
     kdc()
         .args(["wallet", "new", "--name", "cli-test"])
         .env("KDC_HOME", "/tmp/kdc-cli-test")
+        .env("KDC_STORE_PASS", "ClaveFuerte123")
         .assert()
         .success()
         .stdout(predicate::str::contains("0x"));
@@ -140,23 +141,24 @@ fn mainnet_faucet_refused() {
 }
 
 #[test]
-fn setup_detects_ready_binary() {
-    // engine checkout has a built binary: setup must short-circuit offline
+fn setup_build_requires_engine_checkout() {
     kdc()
-        .args([
-            "setup",
-            "--engine-dir",
-            "../kodechain-engine",
-        ])
+        .args(["setup", "--build", "--engine-dir", "."])
         .assert()
-        .success()
-        .stdout(predicate::str::contains("ready").or(predicate::str::contains("version")));
+        .failure()
+        .stderr(predicate::str::contains("has neither").and(predicate::str::contains("go.mod")));
 }
 
 #[test]
 fn setup_refuses_non_http() {
     kdc()
-        .args(["setup", "--from-url", "ftp://example.com/x", "--engine-dir", "."])
+        .args([
+            "setup",
+            "--from-url",
+            "ftp://example.com/x",
+            "--engine-dir",
+            ".",
+        ])
         .assert()
         .failure()
         .stderr(predicate::str::contains("non-HTTP").or(predicate::str::contains("refusing")));
@@ -167,8 +169,9 @@ fn doctor_runs_offline() {
     kdc()
         .args(["doctor", "--engine-dir", "."])
         .assert()
-        .success()
-        .stdout(predicate::str::contains("engine binary"));
+        .failure()
+        .stdout(predicate::str::contains("engine binary"))
+        .stderr(predicate::str::contains("doctor found failed checks"));
 }
 
 #[test]
@@ -180,12 +183,21 @@ fn compose_renders_n_validators() {
     kdc()
         .env("KDC_HOME", dir)
         .args([
-            "compose", "--dpos", "2", "--pbft", "1",
-            "--dpos-ids", "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "--pbft-ids", "0xcccccccccccccccccccccccccccccccccccccccc",
-            "--bootstrap-nodes", "enode://0xboot@127.0.0.1:30403?http_port=8084",
-            "--network", "mainnet",
-            "--output", &out,
+            "compose",
+            "--dpos",
+            "2",
+            "--pbft",
+            "1",
+            "--dpos-ids",
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "--pbft-ids",
+            "0xcccccccccccccccccccccccccccccccccccccccc",
+            "--bootstrap-nodes",
+            "enode://0xboot@127.0.0.1:30403?http_port=8084",
+            "--network",
+            "mainnet",
+            "--output",
+            &out,
         ])
         .assert()
         .success()
@@ -194,8 +206,14 @@ fn compose_renders_n_validators() {
     for svc in ["dpos-1:", "dpos-2:", "pbft-1:"] {
         assert!(yml.contains(svc), "missing {svc}");
     }
-    assert!(!yml.contains("dpos01") && !yml.contains("pbft01"), "no fixed names");
-    assert!(!yml.contains("bootstrap:"), "mainnet has no bootstrap service");
+    assert!(
+        !yml.contains("dpos01") && !yml.contains("pbft01"),
+        "no fixed names"
+    );
+    assert!(
+        !yml.contains("bootstrap:"),
+        "mainnet has no bootstrap service"
+    );
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -216,36 +234,60 @@ fn wallet_export_import_keystore_roundtrip() {
     std::fs::create_dir_all(dir).unwrap();
     let ks = format!("{dir}/demo.keystore.json");
     // crear + exportar cifrado
-    kdc().env("KDC_HOME", dir)
+    kdc()
+        .env("KDC_HOME", dir)
+        .env("KDC_STORE_PASS", "ClaveFuerte123")
         .args(["wallet", "new", "--name", "ksdemo"])
-        .assert().success();
-    kdc().env("KDC_HOME", dir)
+        .assert()
+        .success();
+    kdc()
+        .env("KDC_HOME", dir)
+        .env("KDC_STORE_PASS", "ClaveFuerte123")
         .args(["wallet", "export", "--name", "ksdemo", "--out", &ks])
-        .pipe_stdin(stdin_file(dir, "ClaveFuerte123\n")).unwrap()
-        .assert().success().stdout(predicate::str::contains("keystore exportado"));
+        .pipe_stdin(stdin_file(dir, "ClaveFuerte123\n"))
+        .unwrap()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("keystore exportado"));
     // el archivo NO contiene la seed en claro
     let raw = std::fs::read_to_string(&ks).unwrap();
     let seed_hex = {
-        let s = kdc().env("KDC_HOME", dir)
-            .args(["wallet", "list", "--json"]).output().unwrap();
+        let s = kdc()
+            .env("KDC_HOME", dir)
+            .env("KDC_STORE_PASS", "ClaveFuerte123")
+            .args(["wallet", "list", "--json"])
+            .output()
+            .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&s.stdout).unwrap();
         let ws = v.get("wallets").and_then(|w| w.as_array()).unwrap();
         ws[0].get("key_hex").unwrap().as_str().unwrap().to_string()
     };
-    assert!(!raw.contains(&seed_hex), "¡seed en claro dentro del keystore!");
+    assert!(
+        !raw.contains(&seed_hex),
+        "¡seed en claro dentro del keystore!"
+    );
     assert!(raw.contains("\"aes-256-gcm\""));
     // importar con contraseña correcta en un keystore DISTINTO
     let dir2 = format!("{dir}/inversor");
     std::fs::create_dir_all(&dir2).unwrap();
-    kdc().env("KDC_HOME", &dir2)
+    kdc()
+        .env("KDC_HOME", &dir2)
+        .env("KDC_STORE_PASS", "ClaveFuerte123")
         .args(["wallet", "import-keystore", &ks])
-        .pipe_stdin(stdin_file(dir, "ClaveFuerte123\n")).unwrap()
-        .assert().success().stdout(predicate::str::contains("wallet importada"));
+        .pipe_stdin(stdin_file(dir, "ClaveFuerte123\n"))
+        .unwrap()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("wallet importada"));
     // importar con contraseña errada: aborta
-    kdc().env("KDC_HOME", &dir2)
+    kdc()
+        .env("KDC_HOME", &dir2)
         .args(["wallet", "import-keystore", &ks, "--name", "nope"])
-        .pipe_stdin(stdin_file(dir, "mala\n")).unwrap()
-        .assert().failure().stderr(predicate::str::contains("contraseña incorrecta"));
+        .pipe_stdin(stdin_file(dir, "mala\n"))
+        .unwrap()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("contraseña incorrecta"));
     std::fs::remove_dir_all(dir).ok();
 }
 

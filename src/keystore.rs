@@ -13,9 +13,9 @@
 //!   cripto del engine) y se exige coincidencia con el campo address:
 //!   un keystore adulterado o corrupto ABORTA antes de guardar nada.
 
-use anyhow::{bail, Context, Result};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
+use anyhow::{bail, Context, Result};
 use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -53,8 +53,8 @@ pub struct CryptoBlock {
 pub struct KeystoreFile {
     pub version: u32,
     pub name: String,
-    pub address: String,      // 0x + 40 hex — debe == derivar(seed)
-    pub public_key: String,   // hex — metadato para verificación externa
+    pub address: String,    // 0x + 40 hex — debe == derivar(seed)
+    pub public_key: String, // hex — metadato para verificación externa
     pub crypto: CryptoBlock,
 }
 
@@ -86,7 +86,12 @@ pub fn encrypt_bytes(
     rand::rng().fill(&mut salt);
     rand::rng().fill(&mut nonce);
 
-    let params = KdfParams { n: KDF_N, r: KDF_R, p: KDF_P, salt: hex::encode(salt) };
+    let params = KdfParams {
+        n: KDF_N,
+        r: KDF_R,
+        p: KDF_P,
+        salt: hex::encode(salt),
+    };
     let key = derive_key(password, &params, &salt)?;
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key[..]));
     let ct = cipher
@@ -103,7 +108,9 @@ pub fn encrypt_bytes(
             kdf: "scrypt".into(),
             kdfparams: params,
             cipher: "aes-256-gcm".into(),
-            cipherparams: CipherParams { nonce: hex::encode(nonce) },
+            cipherparams: CipherParams {
+                nonce: hex::encode(nonce),
+            },
             ciphertext: hex::encode(ciphertext),
             tag: hex::encode(tag),
         },
@@ -117,7 +124,11 @@ pub fn decrypt_seed(ks: &KeystoreFile, password: &str) -> Result<Zeroizing<[u8; 
         bail!("versión de keystore no soportada: {}", ks.version);
     }
     if ks.crypto.kdf != "scrypt" || ks.crypto.cipher != "aes-256-gcm" {
-        bail!("KDF/cifrado no soportados: {}/{}", ks.crypto.kdf, ks.crypto.cipher);
+        bail!(
+            "KDF/cifrado no soportados: {}/{}",
+            ks.crypto.kdf,
+            ks.crypto.cipher
+        );
     }
     let salt = hex::decode(&ks.crypto.kdfparams.salt).context("salt hex inválida")?;
     let nonce = hex::decode(&ks.crypto.cipherparams.nonce).context("nonce hex inválido")?;
@@ -132,9 +143,14 @@ pub fn decrypt_seed(ks: &KeystoreFile, password: &str) -> Result<Zeroizing<[u8; 
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key[..]));
     let seed_vec = cipher
         .decrypt(Nonce::from_slice(&nonce), ct.as_ref())
-        .map_err(|_| anyhow::anyhow!("contraseña incorrecta o archivo adulterado (GCM tag inválido)"))?;
+        .map_err(|_| {
+            anyhow::anyhow!("contraseña incorrecta o archivo adulterado (GCM tag inválido)")
+        })?;
     if seed_vec.len() != 32 {
-        bail!("seed descifrada con longitud inesperada: {}", seed_vec.len());
+        bail!(
+            "seed descifrada con longitud inesperada: {}",
+            seed_vec.len()
+        );
     }
     let mut seed = Zeroizing::new([0u8; 32]);
     seed[..].copy_from_slice(&seed_vec);
@@ -163,7 +179,11 @@ pub fn decrypt_bytes(ks: &KeystoreFile, password: &str) -> Result<Zeroizing<Vec<
         bail!("versión de keystore no soportada: {}", ks.version);
     }
     if ks.crypto.kdf != "scrypt" || ks.crypto.cipher != "aes-256-gcm" {
-        bail!("KDF/cifrado no soportados: {}/{}", ks.crypto.kdf, ks.crypto.cipher);
+        bail!(
+            "KDF/cifrado no soportados: {}/{}",
+            ks.crypto.kdf,
+            ks.crypto.cipher
+        );
     }
     let salt = hex::decode(&ks.crypto.kdfparams.salt).context("salt hex inválida")?;
     let nonce = hex::decode(&ks.crypto.cipherparams.nonce).context("nonce hex inválido")?;
@@ -177,7 +197,9 @@ pub fn decrypt_bytes(ks: &KeystoreFile, password: &str) -> Result<Zeroizing<Vec<
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key[..]));
     let out = cipher
         .decrypt(Nonce::from_slice(&nonce), ct.as_ref())
-        .map_err(|_| anyhow::anyhow!("contraseña incorrecta o archivo adulterado (GCM tag inválido)"))?;
+        .map_err(|_| {
+            anyhow::anyhow!("contraseña incorrecta o archivo adulterado (GCM tag inválido)")
+        })?;
     ct.zeroize();
     Ok(Zeroizing::new(out))
 }
@@ -214,7 +236,10 @@ mod tests {
         let mut ct = hex::decode(&bad.crypto.ciphertext).unwrap();
         ct[0] ^= 0xFF; // un solo bit adulterado
         bad.crypto.ciphertext = hex::encode(ct);
-        assert!(decrypt_seed(&bad, PASS).is_err(), "GCM debe detectar la adulteración");
+        assert!(
+            decrypt_seed(&bad, PASS).is_err(),
+            "GCM debe detectar la adulteración"
+        );
     }
 
     #[test]
@@ -222,8 +247,14 @@ mod tests {
         let addr = wallet_crypto::address_for_seed(&SEED);
         let a = encrypt_seed(&SEED, "a", &addr, "k", PASS).unwrap();
         let b = encrypt_seed(&SEED, "a", &addr, "k", PASS).unwrap();
-        assert_ne!(a.crypto.kdfparams.salt, b.crypto.kdfparams.salt, "salt debe ser único");
-        assert_ne!(a.crypto.cipherparams.nonce, b.crypto.cipherparams.nonce, "nonce debe ser único");
+        assert_ne!(
+            a.crypto.kdfparams.salt, b.crypto.kdfparams.salt,
+            "salt debe ser único"
+        );
+        assert_ne!(
+            a.crypto.cipherparams.nonce, b.crypto.cipherparams.nonce,
+            "nonce debe ser único"
+        );
     }
 
     #[test]

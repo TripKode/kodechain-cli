@@ -12,4 +12,5 @@ pub mod qsh;
 pub mod setup;
 pub mod store;
 pub mod store_encrypted;
+pub mod transaction;
 pub mod wallet_crypto;

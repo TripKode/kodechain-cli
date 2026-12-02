@@ -42,6 +42,8 @@ QUICK START (fresh machine)
   kdc setup                      # install engine binary (download → build fallback)
   kdc doctor                     # verify binary, ports, genesis, data dirs
   kdc node start --mode all      # boots bootstrap + dpos01 + pbft01
+  make gen-localnet             # in the engine checkout; creates ignored local keys/genesis
+  kdc --network localnet node start --mode all  # loopback-only localnet
   # ...or N validators via containers:
   kdc compose --dpos 2 --pbft 1  # renders docker-compose.yml (wallets generated)
   docker compose up -d --build
@@ -55,6 +57,8 @@ MODES
   Node roles are fixed by the testnet genesis: bootstrap aggregates both
   chains, dpos01 mines DPOS, pbft01 mines PBFT. Use --mode all for the
   standard 3-node testnet, or start roles individually.
+  Localnet reads validator keys and genesis files from the engine's
+  .local/localnet/ directory and uses HTTP 8184/8182/8181, P2P 31403/31404/31405.
 
 MONEY UNITS
   Amounts on the wire are proton (1 KDC = 10^18 proton, exact strings).
@@ -98,7 +102,9 @@ const WALLET: &str = r#"kdc wallet — ML-DSA-65 wallets (post-quantum signature
 
 CREATE / IMPORT
   kdc wallet new --name alice [--save]   # random seed, prints keys
-  kdc wallet import --key <hex> [--name x]
+  kdc wallet import --key-file <path> [--name x]
+      Use --key-file - or omit both key options to read from hidden stdin.
+      --key remains available but exposes secrets in shell history/process lists.
       Accepts 64-hex seeds (what `new` emits) AND 8064-hex FIPS secrets
       (what the engine genesis tooling emits — first 32 bytes are the seed).
   kdc wallet list                        # keystore (~/.local/share/kdc)
@@ -110,8 +116,9 @@ ADDRESS SCHEME (canonical, matches engine wallets)
   `wallet new` output is directly usable as validator/faucet address.
 
 CUSTODY
-  Keys live in wallets.json (0600). This is TESTNET tooling — never reuse
-  these keys anywhere with value.
+  Wallets are encrypted in wallets.json.enc by default. Set KDC_STORE_PASS
+  for non-interactive use; terminal password prompts do not echo.
+  This is test tooling — never reuse these keys anywhere with value.
 "#;
 
 const TRANSACTIONS: &str = r#"kdc transfer / faucet / critical — moving value

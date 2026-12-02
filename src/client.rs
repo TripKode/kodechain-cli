@@ -48,7 +48,10 @@ impl Engine {
             .await
             .context("node unreachable")?;
         let status = resp.status();
-        let out: Value = resp.json().await.context("invalid JSON from node")?;
+        let raw = resp.bytes().await.context("reading node response")?;
+        let out: Value = serde_json::from_slice(&raw).unwrap_or_else(
+            |_| serde_json::json!({"error": String::from_utf8_lossy(&raw).trim().to_string()}),
+        );
         if !status.is_success() {
             anyhow::bail!("node HTTP {status}: {}", out);
         }
@@ -57,7 +60,8 @@ impl Engine {
 
     pub async fn health(&self) -> Result<bool> {
         let v = self.get("/api/node/health", None).await?;
-        Ok(v.get("status").and_then(|s| s.as_str()).unwrap_or("") != "unhealthy")
+        Ok(v.get("success").and_then(|s| s.as_bool()) == Some(true)
+            && v.pointer("/health/status").and_then(|s| s.as_str()) == Some("healthy"))
     }
 
     pub async fn height(&self, chain: &str) -> Result<u64> {
@@ -96,12 +100,14 @@ impl Engine {
         .await
     }
 
-    pub async fn faucet(&self, address: &str) -> Result<Value> {
-        self.post(
-            "/api/testnet/faucet",
-            &serde_json::json!({ "recipientAddress": address }),
-        )
-        .await
+    pub async fn faucet(&self, address: &str, network: &str) -> Result<Value> {
+        let route = if network == "localnet" {
+            "/api/localnet/faucet"
+        } else {
+            "/api/testnet/faucet"
+        };
+        self.post(route, &serde_json::json!({ "recipientAddress": address }))
+            .await
     }
 
     pub async fn submit_tx(&self, body: &Value) -> Result<Value> {

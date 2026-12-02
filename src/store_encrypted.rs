@@ -55,12 +55,33 @@ pub fn ask_store_password() -> Result<Zeroizing<String>> {
         }
         return Ok(pass);
     }
-    eprint!("Contraseña del keystore local (store cifrado): ");
-    let mut pass = String::new();
-    std::io::stdin().read_line(&mut pass)?;
-    let pass = Zeroizing::new(pass.trim().to_string());
+    let pass = Zeroizing::new(rpassword::prompt_password(
+        "Contraseña del keystore local (store cifrado): ",
+    )?);
     if pass.len() < 8 {
         bail!("contraseña demasiado corta (mínimo 8)");
+    }
+    Ok(pass)
+}
+
+/// Prompt for a new encryption password without echoing it to the terminal.
+/// KDC_STORE_PASS is supported for non-interactive automation.
+pub fn ask_new_store_password() -> Result<Zeroizing<String>> {
+    if let Ok(pass) = std::env::var("KDC_STORE_PASS") {
+        if pass.len() < 8 {
+            bail!("contraseña demasiado corta (mínimo 8)");
+        }
+        return Ok(Zeroizing::new(pass));
+    }
+    let pass = Zeroizing::new(rpassword::prompt_password(
+        "Nueva contraseña del keystore (mínimo 8): ",
+    )?);
+    if pass.len() < 8 {
+        bail!("contraseña demasiado corta (mínimo 8)");
+    }
+    let confirm = Zeroizing::new(rpassword::prompt_password("Repite la contraseña: ")?);
+    if *pass != *confirm {
+        bail!("las contraseñas no coinciden");
     }
     Ok(pass)
 }
@@ -94,15 +115,27 @@ pub fn lock(password: &str) -> Result<usize> {
     // Nota: el campo address del envelope es un marcador, no una wallet real.
     let payload = raw.into_bytes();
     let ks = keystore::encrypt_bytes(
-        &payload, "kdc-store", "0x0000000000000000000000000000000000000000",
-        "store-envelope", password)?;
-    let envelope = StoreEnvelope { version: 1, kind: "kdc-store-v1".into(), keystore: ks };
+        &payload,
+        "kdc-store",
+        "0x0000000000000000000000000000000000000000",
+        "store-envelope",
+        password,
+    )?;
+    let envelope = StoreEnvelope {
+        version: 1,
+        kind: "kdc-store-v1".into(),
+        keystore: ks,
+    };
     let enc = enc_path()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         let f = std::fs::OpenOptions::new()
-            .write(true).create(true).truncate(true).mode(0o600).open(&enc)?;
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&enc)?;
         serde_json::to_writer_pretty(&f, &envelope)?;
     }
     #[cfg(not(unix))]
@@ -136,7 +169,11 @@ pub fn unlock(password: &str) -> Result<usize> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         let f = std::fs::OpenOptions::new()
-            .write(true).create(true).truncate(true).mode(0o600).open(&plain)?;
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&plain)?;
         serde_json::to_writer_pretty(&f, &list)?;
     }
     #[cfg(not(unix))]
@@ -178,30 +215,48 @@ pub fn load_any() -> Result<Vec<SavedWallet>> {
     crate::store::load()
 }
 
-/// Guarda el store respetando el modo actual (cifrado o plano).
+/// Guarda siempre un store cifrado y retira el archivo plano después de escribirlo.
 pub fn save_any(list: &[SavedWallet]) -> Result<()> {
-    if store_is_locked() {
-        let pass = ask_store_password()?;
-        let payload = serde_json::to_vec(list)?;
-        let ks = keystore::encrypt_bytes(
-            &payload, "kdc-store", "0x0000000000000000000000000000000000000000",
-            "store-envelope", &pass)?;
-        let envelope = StoreEnvelope { version: 1, kind: "kdc-store-v1".into(), keystore: ks };
-        let enc = enc_path()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let f = std::fs::OpenOptions::new()
-                .write(true).create(true).truncate(true).mode(0o600).open(&enc)?;
-            serde_json::to_writer_pretty(&f, &envelope)?;
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&enc, serde_json::to_string_pretty(&envelope)?)?;
-        }
-        return Ok(());
+    let already_locked = store_is_locked();
+    let pass = if already_locked {
+        ask_store_password()?
+    } else {
+        ask_new_store_password()?
+    };
+    let payload = serde_json::to_vec(list)?;
+    let ks = keystore::encrypt_bytes(
+        &payload,
+        "kdc-store",
+        "0x0000000000000000000000000000000000000000",
+        "store-envelope",
+        &pass,
+    )?;
+    let envelope = StoreEnvelope {
+        version: 1,
+        kind: "kdc-store-v1".into(),
+        keystore: ks,
+    };
+    let enc = enc_path()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&enc)?;
+        serde_json::to_writer_pretty(&f, &envelope)?;
     }
-    crate::store::save_all(list)
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&enc, serde_json::to_string_pretty(&envelope)?)?;
+    }
+    let plain = plain_path()?;
+    if plain.exists() {
+        overwrite_and_remove(&plain)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -211,13 +266,27 @@ mod tests {
     #[test]
     fn store_envelope_roundtrip() {
         let list = vec![SavedWallet {
-            name: "t".into(), address: "0xabc".into(), public_key: "pk".into(),
-            key_hex: "aa".repeat(32), key_format: "seed".into(), created_at: "1".into(),
+            name: "t".into(),
+            address: "0xabc".into(),
+            public_key: "pk".into(),
+            key_hex: "aa".repeat(32),
+            key_format: "seed".into(),
+            created_at: "1".into(),
         }];
         let payload = serde_json::to_vec(&list).unwrap();
-        let ks = keystore::encrypt_bytes(&payload, "kdc-store",
-            "0x0000000000000000000000000000000000000000", "env", "pass-1234").unwrap();
-        let env = StoreEnvelope { version: 1, kind: "kdc-store-v1".into(), keystore: ks };
+        let ks = keystore::encrypt_bytes(
+            &payload,
+            "kdc-store",
+            "0x0000000000000000000000000000000000000000",
+            "env",
+            "pass-1234",
+        )
+        .unwrap();
+        let env = StoreEnvelope {
+            version: 1,
+            kind: "kdc-store-v1".into(),
+            keystore: ks,
+        };
         let json = serde_json::to_string(&env).unwrap();
         let back: StoreEnvelope = serde_json::from_str(&json).unwrap();
         let dec = keystore::decrypt_bytes(&back.keystore, "pass-1234").unwrap();

@@ -2,7 +2,7 @@
 name = "kodechain-cli"
 version = "0.1.2"
 edition = "2021"
-description = "kdc — CLI for the KodeChain testnet: run nodes, manage wallets, submit transactions (post-quantum: QSH + ML-DSA-65)"
+description = "kdc — CLI for KodeChain networks: run nodes, manage wallets, submit transactions (post-quantum: QSH + ML-DSA-65)"
 license = "MIT"
 
 [[bin]]
@@ -26,6 +26,8 @@ dirs = "5"
 tabled = "0.18"
 libc = "0.2.189"
 sha3 = "0.10.8"
+sha2 = "0.10"
+rpassword = "7"
 
 [dev-dependencies]
 assert_cmd = "2"

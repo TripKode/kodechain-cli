@@ -39,8 +39,8 @@ GitHub Release, unzip, and use `kdc.exe` from PowerShell or CMD.
 - **Nodes**: `kdc node start` needs the engine binary
   (`kodechain-node-validator.exe`) built for Windows. Process
   management uses `taskkill`/`tasklist` internally (no dependencies).
-- **Keystore**: `%APPDATA%\kdc\wallets.json` (inherits the user
-  profile's private ACL).
+- **Keystore**: `%APPDATA%\kdc\wallets.json.enc` (encrypted by default;
+  inherits the user profile's private ACL).
 - **Env** (PowerShell):
   `$env:KODECHAIN_ENGINE_DIR = "C:\kodechain\kodechain-engine"`;
   persistent via `setx`, or per-command: `kdc --engine-dir C:\... node status`.
@@ -49,21 +49,28 @@ GitHub Release, unzip, and use `kdc.exe` from PowerShell or CMD.
 - **TLS**: rustls (pure Rust, no OpenSSL). All commands work exactly as
   on Linux.
 
-## Networks: testnet + mainnet
+## Networks: testnet, mainnet + localnet
 
 ```bash
 kdc --network testnet node start --mode all   # default: full local testnet
 kdc --network mainnet node start --mode dpos \
   --node-id 0x<your-validator-wallet> \
   --bootstrap-nodes "enode://<id>@<ip>:<p2p>?http_port=<port>"
+
+# Local isolated 3-role node set (run from the engine checkout)
+make gen-localnet
+kdc --network localnet node start --mode all
+kdc --network localnet faucet <address>
 ```
 
 Protocol rule: **mainnet runs a SINGLE bootstrap** (it boots the network
 at genesis), so `kdc` only deploys `dpos`|`pbft` validators there —
 `--mode bootstrap|all` is refused with an explanation. Testnet deploys
-all three roles. Mainnet data dirs are `./data-mainnet-*` (testnet:
-`archive-testnet/...`); ports/p2p/data-dir are overridable per flag, so
-both networks can run on one machine. No faucet on mainnet.
+all three roles. Each network uses separate `data/<network>/<role>/<node-id>`
+directories unless an existing legacy data directory is present. Localnet
+uses loopback ports 8184/8182/8181 and P2P ports 31403/31404/31405. Its
+generated keys and genesis files stay in the engine checkout's ignored
+`.local/localnet/` directory. No faucet on mainnet.
 
 Env: `KODECHAIN_NETWORK`, `KODECHAIN_MAINNET_BOOTSTRAP` (instead of
 `--bootstrap-nodes`). `kdc manual mainnet` has the full guide.
@@ -79,17 +86,17 @@ kdc compose --dpos 2 --pbft 1    # render docker-compose.yml (wallets generated)
 docker compose up -d --build     # run the rendered topology
 ```
 
-`setup` verifies the binary answers `-version` before reporting ready.
-Prebuilt binaries live in GitHub Releases
-(`.../releases/download/<tag>/kodechain-node-validator-<os>-<arch>`,
-Linux amd64/arm64 + Windows amd64); nothing is published yet, so today
-`setup` downloads only with an explicit `--from-url`, otherwise use
-`--build`.
+`setup` resolves `latest` through the GitHub Releases latest-download route,
+requires HTTPS, verifies the downloaded engine against that release's
+`SHA256SUMS.txt`, and only then writes the executable. Releases publish Linux
+amd64/arm64 and Windows amd64 binaries. `--from-url` also requires a sibling
+`SHA256SUMS.txt` entry for the selected asset.
 
 ## Quick start (engine checkout next to this repo, or set `--engine-dir`)
 
 ```bash
 kdc node start --mode all   # bootstrap :8084 + dpos01 :8082 + pbft01 :8081
+kdc --network localnet node start --mode all # local 818x ports; keys from .local/localnet
 kdc node status             # process + health + heights + stake locks
 kdc wallet new --name alice # fresh ML-DSA-65 wallet, saved in keystore
 kdc faucet <address>        # 1000 test KDC (~15s to mine, 1h cooldown)
@@ -109,8 +116,8 @@ Keystore names resolve anywhere an address is accepted
 | `node stop --mode …` | SIGTERM (taskkill on Windows) via pidfile |
 | `node status` | process + HTTP health + DPOS/PBFT heights + KDC_STAKED locks |
 | `node logs --node … --lines N --filter x` | Tail node logs with grep filter (`bootstrap\|dpos01\|pbft01`, `dpos`/`pbft` aliases) |
-| `wallet new/import/list/balance/address/sign/history` | Keystore (0600). Import accepts 64-hex seeds AND 8064-hex engine FIPS secrets |
-| `faucet <addr>` | 1000 KDC via DPOS (testnet only; refused on mainnet) |
+| `wallet new/import/list/balance/address/sign/history` | Keystore encrypted by default. Import accepts `--key-file`, stdin, or deprecated `--key` |
+| `faucet <addr>` | Testnet/localnet KDC via DPOS (localnet has no cooldown; refused on mainnet) |
 | `transfer --from --to --kdc/--proton` | Exact decimal math (no float error). Mined by DPOS |
 | `critical --from --record [--detail]` | PBFT-anchored record (instant finality) |
 | `chain height/blocks/block --chain` | Both chains, real pagination (`--limit/--offset`); block by height or `0x` hash |
@@ -122,7 +129,7 @@ Keystore names resolve anywhere an address is accepted
 | `doctor` | Binary, ports (serving/free), genesis, data dirs, node health |
 | `compose --dpos N --pbft M` | Render docker-compose.yml for N+M validators (wallets generated). Flags: `--dpos-ids/--pbft-ids/--bootstrap-id/--bootstrap-nodes/--genesis-dpos/--genesis-pbft/--output/--context`; secrets via `.env` (`FAUCET_PRIVATE_KEY`, `GENESIS_MESSAGE`) |
 
-Global flags: `--json` (machine output), `--network testnet|mainnet`,
+Global flags: `--json` (machine output), `--network testnet|mainnet|localnet`,
 `--engine-dir`, `--boot-url`.
 
 ## Chain routing + money units
@@ -143,9 +150,11 @@ Global flags: `--json` (machine output), `--network testnet|mainnet`,
 - Canonical ports — HTTP 8084/8082/8081, P2P 30403/30404/30505
   (bootstrap/dpos/pbft); beacon = HTTP+1000. `kdc compose` keeps the
   first node of each role on these and shifts extras by +10/+10.
-- Data dirs (engine checkout): testnet
-  `archive-testnet/data-testnet-{bootstrap,dpos01,pbft01}`, mainnet
-  `./data-mainnet-{dpos01,pbft01}`. State survives reboot (LevelDB):
+- Localnet ports — HTTP 8184/8182/8181, P2P 31403/31404/31405; default
+  DPOS block interval is 1s. `node start --mode all` keeps each role in a
+  separate data subdirectory and offsets explicit shared port overrides.
+- Data dirs (engine checkout): `data/<network>/<role>/<node-id>`;
+  existing testnet/mainnet legacy directories are reused in place. State survives reboot (LevelDB):
   just `start` again.
 - Pidfiles live inside each data dir (`kdc.pid`) + a registry at
   `<keystore>/nodes.json`, so custom `--data-dir` nodes are found by
@@ -180,12 +189,13 @@ kdc compose --dpos-ids 0xaaa,0xbbb --pbft-ids 0xccc --network mainnet \
 | `KODECHAIN_NETWORK` / `--network` | `testnet` |
 | `KODECHAIN_BOOT_URL` / `_DPOS_URL` / `_PBFT_URL` / `--boot-url` | localhost:8084/8082/8081 |
 | `KODECHAIN_MAINNET_BOOTSTRAP` / `--bootstrap-nodes` | (required on mainnet) `enode://<id>@<ip>:<p2p>?http_port=<http>` |
-| `KODECHAIN_ENGINE_RELEASE_URL` / `--from-url` | `github.com/TripKode/kodechain-engine/releases/download/<version>/kodechain-node-validator-<os>-<arch>` |
-| `KODECHAIN_BEACON_INTERVAL` | `5` |
+| `KODECHAIN_ENGINE_RELEASE_URL` / `--from-url` | HTTPS engine asset URL with matching `SHA256SUMS.txt` |
+| `KODECHAIN_BEACON_INTERVAL` | `5` (`1` on localnet) |
 | `KODECHAIN_BIDIR_SYNC` | `30s` |
 | `KDC_LAN_IP` | auto-detected LAN IP (used for validator → bootstrap enodes) |
 | `KDC_HOME` | OS data dir (`~/.local/share/kdc`, `%APPDATA%\kdc` on Windows) |
-| `FAUCET_PRIVATE_KEY` | read from genesis accounts file (bootstrap only, never CLI-managed) |
+| `KDC_STORE_PASS` | optional non-interactive password for the encrypted wallet keystore |
+| `FAUCET_PRIVATE_KEY` | bootstrap process only; localnet reads its key from ignored `.local/localnet/accounts.env` |
 
 ## Cryptography
 

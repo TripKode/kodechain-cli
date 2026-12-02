@@ -13,10 +13,13 @@ use kodechain_cli::output;
 use kodechain_cli::setup;
 use kodechain_cli::store;
 use kodechain_cli::store_encrypted;
+use kodechain_cli::transaction;
 use kodechain_cli::wallet_crypto;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::io::IsTerminal;
+use zeroize::Zeroize;
 
 use client::Engine;
 
@@ -24,7 +27,7 @@ use client::Engine;
 #[command(
     name = "kdc",
     version,
-    about = "KodeChain testnet CLI — nodes, wallets, transactions (post-quantum)"
+    about = "KodeChain CLI — nodes, wallets, transactions (post-quantum)"
 )]
 struct Cli {
     /// Output raw JSON instead of tables
@@ -36,9 +39,13 @@ struct Cli {
     /// Bootstrap node URL override
     #[arg(long, global = true)]
     boot_url: Option<String>,
-    /// Network: testnet (3 roles) or mainnet (validators only — the
-    /// protocol runs a single bootstrap there)
-    #[arg(long, global = true, default_value = "testnet", env = "KODECHAIN_NETWORK")]
+    /// Network: testnet, isolated localnet, or mainnet (validators only)
+    #[arg(
+        long,
+        global = true,
+        default_value = "testnet",
+        env = "KODECHAIN_NETWORK"
+    )]
     network: String,
     #[command(subcommand)]
     cmd: Cmd,
@@ -46,7 +53,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Start/stop/inspect testnet nodes
+    /// Start/stop/inspect network nodes
     Node {
         #[command(subcommand)]
         op: NodeOp,
@@ -231,8 +238,12 @@ enum WalletOp {
     },
     /// Import from 64-hex seed or 8064-hex FIPS secret
     Import {
-        #[arg(long)]
-        key: String,
+        /// Deprecated: this secret remains visible in process listings/history.
+        #[arg(long, conflicts_with = "key_file")]
+        key: Option<String>,
+        /// Read a key from a file, or use '-' to read one line from stdin.
+        #[arg(long, conflicts_with = "key")]
+        key_file: Option<String>,
         #[arg(long, default_value = "")]
         name: String,
     },
@@ -302,10 +313,20 @@ enum ChainOp {
 }
 
 fn engine(cli: &Cli) -> Result<Engine> {
-    Ok(Engine::new(&config::node_url(
+    Ok(Engine::new(&config::node_url_for(
+        &cli.network,
         "boot",
         cli.boot_url.as_deref(),
     )))
+}
+
+async fn account_nonce(engine: &Engine, address: &str) -> Result<u64> {
+    let account = engine.account(address).await?;
+    account
+        .get("account")
+        .and_then(|account| account.get("nonce"))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| anyhow::anyhow!("node response did not contain account nonce"))
 }
 
 fn resolve_addr(s: &str) -> String {
@@ -313,6 +334,26 @@ fn resolve_addr(s: &str) -> String {
         Ok(w) => w.address,
         Err(_) => s.to_string(),
     }
+}
+
+fn resolve_addr_in(wallets: &[store::SavedWallet], value: &str) -> String {
+    store::find_in(wallets, value)
+        .map(|wallet| wallet.address)
+        .unwrap_or_else(|_| value.to_string())
+}
+
+fn sign_from_wallet(wallet: &store::SavedWallet, message: &[u8]) -> Result<(String, String)> {
+    let mut seed = wallet_crypto::seed_from_any_key(&wallet.key_hex)
+        .context("la wallet debe usar una seed ML-DSA de 32 bytes para firmar")?;
+    let address = wallet_crypto::address_for_seed(&seed);
+    if !address.eq_ignore_ascii_case(&wallet.address) {
+        seed.zeroize();
+        anyhow::bail!("el keystore no coincide con la dirección derivada de la seed")
+    }
+    let public_key = hex::encode(wallet_crypto::public_bytes(&seed));
+    let signature = wallet_crypto::sign(&seed, message)?;
+    seed.zeroize();
+    Ok((public_key, hex::encode(signature)))
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -331,8 +372,8 @@ fn kdc_fmt(proton: &str) -> String {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.network.as_str() {
-        "testnet" | "mainnet" => {}
-        other => anyhow::bail!("--network must be testnet|mainnet, got '{other}'"),
+        "testnet" | "mainnet" | "localnet" => {}
+        other => anyhow::bail!("--network must be testnet|mainnet|localnet, got '{other}'"),
     }
     let out_json = cli.json;
     let j = |v: &serde_json::Value| {
@@ -346,8 +387,30 @@ async fn main() -> Result<()> {
 
     match &cli.cmd {
         Cmd::Manual { topic } => manual::show(topic.as_deref()),
-        Cmd::Compose { dpos, pbft, dpos_ids, pbft_ids, bootstrap_nodes, bootstrap_id, output, context, genesis_dpos, genesis_pbft, prebuilt, with_bootstrap } => {
-            async fn resolve_ids(prefix: &str, want: usize, given: &str) -> Result<Vec<String>> {
+        Cmd::Compose {
+            dpos,
+            pbft,
+            dpos_ids,
+            pbft_ids,
+            bootstrap_nodes,
+            bootstrap_id,
+            output,
+            context,
+            genesis_dpos,
+            genesis_pbft,
+            prebuilt,
+            with_bootstrap,
+        } => {
+            if cli.network == "localnet" {
+                anyhow::bail!("compose does not support localnet's host-only loopback topology; use 'kdc node start --network localnet --mode all'");
+            }
+            fn resolve_ids(
+                prefix: &str,
+                want: usize,
+                given: &str,
+                wallets: &mut Vec<store::SavedWallet>,
+                changed: &mut bool,
+            ) -> Result<Vec<String>> {
                 let mut ids: Vec<String> = given
                     .split(',')
                     .map(|s| s.trim().to_string())
@@ -355,7 +418,7 @@ async fn main() -> Result<()> {
                     .collect();
                 ids = ids
                     .into_iter()
-                    .map(|x| match store_encrypted::find_any(&x) {
+                    .map(|x| match store::find_in(wallets, &x) {
                         Ok(w) => w.address,
                         Err(_) => x,
                     })
@@ -363,34 +426,58 @@ async fn main() -> Result<()> {
                 let mut n = 0;
                 while ids.len() < want {
                     n += 1;
-                    let seed = wallet_crypto::random_seed();
+                    let mut seed = wallet_crypto::random_seed();
                     let addr = wallet_crypto::address_for_seed(&seed);
                     let name = format!("{prefix}-{n}");
-                    if store_encrypted::find_any(&name).is_ok() {
+                    if store::find_in(wallets, &name).is_ok() {
                         continue;
                     }
-                    store::add(store::SavedWallet {
+                    wallets.push(store::SavedWallet {
                         name: name.clone(),
                         address: addr.clone(),
                         public_key: hex::encode(wallet_crypto::public_bytes(&seed)),
                         key_hex: hex::encode(seed),
                         key_format: "seed".into(),
                         created_at: chrono_now(),
-                    })?;
-                    output::info(&format!("generated wallet {name} ({addr}) — fund + register it"));
+                    });
+                    *changed = true;
+                    seed.zeroize();
+                    output::info(&format!(
+                        "generated wallet {name} ({addr}) — fund + register it"
+                    ));
                     ids.push(addr);
                 }
                 Ok(ids)
             }
-            let dpos_ids = resolve_ids("validator-dpos", *dpos, dpos_ids).await?;
-            let pbft_ids = resolve_ids("validator-pbft", *pbft, pbft_ids).await?;
+            let mut wallets = store_encrypted::load_any()?;
+            let mut changed_wallets = false;
+            let dpos_ids = resolve_ids(
+                "validator-dpos",
+                *dpos,
+                dpos_ids,
+                &mut wallets,
+                &mut changed_wallets,
+            )?;
+            let pbft_ids = resolve_ids(
+                "validator-pbft",
+                *pbft,
+                pbft_ids,
+                &mut wallets,
+                &mut changed_wallets,
+            )?;
+            if changed_wallets {
+                store_encrypted::save_any(&wallets)?;
+            }
             let spec = compose::ComposeSpec {
                 network: cli.network.clone(),
                 dpos_ids,
                 pbft_ids,
-                bootstrap_nodes: bootstrap_nodes.clone().or_else(|| std::env::var("KODECHAIN_MAINNET_BOOTSTRAP").ok()),
+                bootstrap_nodes: bootstrap_nodes
+                    .clone()
+                    .or_else(|| std::env::var("KODECHAIN_MAINNET_BOOTSTRAP").ok()),
                 context: context.clone(),
-                beacon_interval: std::env::var("KODECHAIN_BEACON_INTERVAL").unwrap_or_else(|_| "5".into()),
+                beacon_interval: std::env::var("KODECHAIN_BEACON_INTERVAL")
+                    .unwrap_or_else(|_| "5".into()),
                 bidir_sync: std::env::var("KODECHAIN_BIDIR_SYNC").unwrap_or_else(|_| "30s".into()),
                 genesis_dpos: genesis_dpos.clone(),
                 genesis_pbft: genesis_pbft.clone(),
@@ -400,35 +487,54 @@ async fn main() -> Result<()> {
             let boot_id = if cli.network == "mainnet" && !*with_bootstrap {
                 None
             } else if let Some(id) = bootstrap_id.clone() {
-                let addr = match store::find(&id) {
+                let addr = match store_encrypted::find_any(&id) {
                     Ok(w) => w.address,
                     Err(_) => id,
                 };
                 Some(addr)
             } else {
                 let engine_dir = config::resolve_engine_dir(cli.engine_dir.as_deref())?;
-                let txt = std::fs::read_to_string(engine_dir.join("archives/genesis_testnet_accounts.txt"))?;
+                let txt = std::fs::read_to_string(
+                    engine_dir.join("archives/genesis_testnet_accounts.txt"),
+                )?;
                 let wallets = genesis::parse_accounts(&txt)?;
-                Some(genesis::find_wallet(&wallets, "Testnet_Faucet")?.address.clone())
+                Some(
+                    genesis::find_wallet(&wallets, "Testnet_Faucet")?
+                        .address
+                        .clone(),
+                )
             };
             let yml = compose::render(&spec, boot_id.as_deref())?;
             std::fs::write(output, &yml)?;
             if !j(&serde_json::json!({"compose": output})) {
                 output::ok(&format!("wrote {output} ({dpos} dpos + {pbft} pbft)"));
-                output::info("next: docker compose up -d --build  |  then register validators (ritual)");
+                output::info(
+                    "next: docker compose up -d --build  |  then register validators (ritual)",
+                );
             }
         }
-        Cmd::Setup { version, from_url, build, dest } => {
-            let engine_dir = config::resolve_engine_dir(cli.engine_dir.as_deref()).or_else(|_| {
-                // setup must work even without an engine checkout (download path)
-                Ok::<_, anyhow::Error>(std::env::current_dir()?)
-            })?;
-            let dest = dest.clone().map(std::path::PathBuf::from).unwrap_or_else(|| engine_dir.join(setup::binary_name()));
+        Cmd::Setup {
+            version,
+            from_url,
+            build,
+            dest,
+        } => {
+            let engine_dir =
+                config::resolve_engine_dir(cli.engine_dir.as_deref()).or_else(|_| {
+                    // setup must work even without an engine checkout (download path)
+                    Ok::<_, anyhow::Error>(std::env::current_dir()?)
+                })?;
+            let dest = dest
+                .clone()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| config::engine_binary_path(&engine_dir));
             if dest.exists() && !build {
                 // already present: verify it answers -version
                 match setup::binary_version(&dest).await {
                     Ok(v) => {
-                        if !j(&serde_json::json!({"binary": dest.display().to_string(), "version": v, "ready": true})) {
+                        if !j(
+                            &serde_json::json!({"binary": dest.display().to_string(), "version": v, "ready": true}),
+                        ) {
                             output::ok(&format!("engine ready: {} ({})", dest.display(), v));
                         }
                         return Ok(());
@@ -441,7 +547,9 @@ async fn main() -> Result<()> {
                 output::info(&format!("building from {} …", src_dir.display()));
                 setup::build_from_source(&src_dir, &dest).await?;
             } else {
-                let url = from_url.clone().unwrap_or_else(|| setup::default_release_url(version));
+                let url = from_url
+                    .clone()
+                    .unwrap_or_else(|| setup::default_release_url(version));
                 output::info(&format!("downloading {url} …"));
                 let n = setup::download(&url, &dest).await?;
                 output::info(&format!("downloaded {} bytes", n));
@@ -452,42 +560,75 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Doctor => {
-            // binary
             let mut rows: Vec<(String, String)> = Vec::new();
-            let bin_candidates = [
-                config::resolve_engine_dir(cli.engine_dir.as_deref())
-                    .map(|d| d.join(setup::binary_name()))
-                    .unwrap_or_else(|_| std::path::PathBuf::from(setup::binary_name())),
-            ];
+            let mut checks = Vec::new();
+            let bin_candidates = [config::resolve_engine_dir(cli.engine_dir.as_deref())
+                .map(|d| config::engine_binary_path(&d))
+                .unwrap_or_else(|_| config::engine_binary_path(std::path::Path::new(".")))];
             for bin in bin_candidates {
                 match setup::binary_version(&bin).await {
-                    Ok(v) => rows.push(("engine binary".into(), format!("{} ({})", bin.display(), v))),
-                    Err(_) => rows.push(("engine binary".into(), format!("MISSING at {} (kdc setup)", bin.display()))),
+                    Ok(v) => {
+                        rows.push(("engine binary".into(), format!("{} ({})", bin.display(), v)));
+                        checks.push(serde_json::json!({"name":"engine binary", "passed":true}));
+                    }
+                    Err(_) => {
+                        rows.push((
+                            "engine binary".into(),
+                            format!("MISSING at {} (kdc setup)", bin.display()),
+                        ));
+                        checks.push(serde_json::json!({"name":"engine binary", "passed":false}));
+                    }
                 }
             }
-            // ports
-            for (label, port) in [("bootstrap :8084", 8084u16), ("dpos :8082", 8082), ("pbft :8081", 8081)] {
-                let url = format!("http://localhost:{port}/api/node/health");
-                let ok = reqwest::get(&url).await.map(|r| r.status().is_success()).unwrap_or(false);
-                rows.push((format!("port {label}"), if ok { "serving".into() } else { "free".into() }));
-            }
-            // genesis + data dirs
             if let Ok(dir) = config::resolve_engine_dir(cli.engine_dir.as_deref()) {
-                let g = dir.join("archives/genesis_testnet_accounts.txt");
-                rows.push(("genesis wallets".into(), if g.exists() { "present".into() } else { "MISSING (make gen-testnet)".into() }));
-                for d in ["archive-testnet/data-testnet-bootstrap", "archive-testnet/data-testnet-dpos01", "archive-testnet/data-testnet-pbft01"] {
-                    let p = dir.join(d);
-                    rows.push((format!("data {d}"), if p.exists() { "present".into() } else { "absent (fresh)".into() }));
+                let required = if cli.network == "localnet" {
+                    vec![
+                        ".local/localnet/accounts.env",
+                        ".local/localnet/genesis-localnet-dpos.json",
+                        ".local/localnet/genesis-localnet-pbft.json",
+                    ]
+                } else if cli.network == "testnet" {
+                    vec!["archives/genesis_testnet_accounts.txt"]
+                } else {
+                    Vec::new()
+                };
+                for artifact in required {
+                    let present = dir.join(artifact).is_file();
+                    rows.push((
+                        artifact.into(),
+                        if present {
+                            "present".into()
+                        } else {
+                            "MISSING".into()
+                        },
+                    ));
+                    checks.push(serde_json::json!({"name":artifact, "passed":present}));
                 }
             }
-            // node reachability
-            for (label, url) in [("bootstrap", config::node_url("boot", cli.boot_url.as_deref())), ("dpos01", config::node_url("dpos", None)), ("pbft01", config::node_url("pbft", None))] {
+            for (label, url) in [
+                (
+                    "bootstrap",
+                    config::node_url_for(&cli.network, "boot", cli.boot_url.as_deref()),
+                ),
+                ("dpos01", config::node_url_for(&cli.network, "dpos", None)),
+                ("pbft01", config::node_url_for(&cli.network, "pbft", None)),
+            ] {
                 let eng = Engine::new(&url);
                 let h = eng.health().await.unwrap_or(false);
-                rows.push((format!("node {label}"), if h { "healthy".into() } else { "down".into() }));
+                rows.push((
+                    format!("node {label}"),
+                    if h { "healthy".into() } else { "down".into() },
+                ));
+                checks.push(serde_json::json!({"name":format!("node {label}"), "passed":h}));
             }
-            if !j(&serde_json::json!({"ok": true})) {
+            let ok = checks
+                .iter()
+                .all(|c| c.get("passed").and_then(serde_json::Value::as_bool) == Some(true));
+            if !j(&serde_json::json!({"ok": ok, "checks": checks})) {
                 output::kv(rows);
+            }
+            if !ok {
+                anyhow::bail!("doctor found failed checks");
             }
         }
         Cmd::Config => {
@@ -501,10 +642,16 @@ async fn main() -> Result<()> {
                 ),
                 (
                     "bootstrap".into(),
-                    config::node_url("boot", cli.boot_url.as_deref()),
+                    config::node_url_for(&cli.network, "boot", cli.boot_url.as_deref()),
                 ),
-                ("dpos01".into(), config::node_url("dpos", None)),
-                ("pbft01".into(), config::node_url("pbft", None)),
+                (
+                    "dpos01".into(),
+                    config::node_url_for(&cli.network, "dpos", None),
+                ),
+                (
+                    "pbft01".into(),
+                    config::node_url_for(&cli.network, "pbft", None),
+                ),
                 (
                     "keystore".into(),
                     config::home_dir()
@@ -520,11 +667,11 @@ async fn main() -> Result<()> {
         Cmd::Wallet { op } => wallet_cmd(&cli, op, out_json).await?,
         Cmd::Faucet { address } => {
             if cli.network == "mainnet" {
-                anyhow::bail!("no faucet on mainnet (testnet-only subsidy)");
+                anyhow::bail!("no faucet on mainnet");
             }
             let e = engine(&cli)?;
             let addr = resolve_addr(address);
-            let out = e.faucet(&addr).await?;
+            let out = e.faucet(&addr, &cli.network).await?;
             if !j(&out) {
                 output::ok(&format!(
                     "faucet accepted for {addr} (mined by DPOS in ~15s)"
@@ -540,18 +687,47 @@ async fn main() -> Result<()> {
             kdc,
             proton,
         } => {
-            let e = engine(&cli)?;
             let proton = match (kdc, proton) {
                 (Some(k), _) => amount::kdc_to_proton(k)?,
                 (None, Some(p)) => p.clone(),
                 (None, None) => anyhow::bail!("pass --kdc or --proton"),
             };
+            let wallets = store_encrypted::load_any()?;
+            let from_wallet = store::find_in(&wallets, from)?;
+            let from_addr = from_wallet.address.clone();
+            let to_addr = resolve_addr_in(&wallets, to);
+            let e = engine(&cli)?;
+            let nonce = account_nonce(&e, &from_addr).await?;
+            let chain_id = transaction::chain_id(&cli.network, "DPOS")?;
+            let gas_limit = 21_000u64;
+            let gas_price = 1_000_000_000u64;
+            let message = transaction::signing_message(
+                &cli.network,
+                chain_id,
+                "DPOS",
+                &from_addr,
+                &to_addr,
+                &proton,
+                nonce,
+                "TRANSFER",
+                &[],
+                gas_limit,
+                gas_price,
+            );
+            let (public_key, signature) = sign_from_wallet(&from_wallet, &message)?;
             let body = serde_json::json!({
-                "type": "transfer",
-                "from": resolve_addr(from),
-                "to": resolve_addr(to),
+                "type": "TRANSFER",
+                "from": from_addr,
+                "to": to_addr,
                 "amount_proton": proton,
-                "gasPrice": 1_000_000_000u64,
+                "network": cli.network,
+                "chain_id": chain_id,
+                "consensus_type": "DPOS",
+                "nonce": nonce,
+                "public_key": public_key,
+                "signature": signature,
+                "gas_limit": gas_limit,
+                "gas_price": gas_price,
             });
             let out = e.submit_tx(&body).await?;
             let hash = out
@@ -568,14 +744,59 @@ async fn main() -> Result<()> {
             record,
             detail,
         } => {
+            let wallets = store_encrypted::load_any()?;
+            let from_wallet = store::find_in(&wallets, from)?;
+            let from_addr = from_wallet.address.clone();
             let e = engine(&cli)?;
+            let nonce = account_nonce(&e, &from_addr).await?;
+            let chain_id = transaction::chain_id(&cli.network, "PBFT")?;
+            let gas_limit = 21_000u64;
+            let gas_price = 1_000_000_000u64;
+            let content = if detail.is_empty() {
+                record.clone()
+            } else {
+                format!("{record}\n{detail}")
+            };
+            let mut entropy = wallet_crypto::random_seed();
+            let record_id = format!("kdc-{}", hex::encode(&entropy[..8]));
+            entropy.zeroize();
+            let record_data = transaction::CriticalRecordData {
+                account_address: from_addr.clone(),
+                record_type: "document".into(),
+                record_hash: kodechain_cli::qsh::qsh_hex(content.as_bytes()),
+                content,
+                record_id,
+                cost: 0,
+            };
+            let data = serde_json::to_vec(&record_data)?;
+            let message = transaction::signing_message(
+                &cli.network,
+                chain_id,
+                "PBFT",
+                &from_addr,
+                &from_addr,
+                "1",
+                nonce,
+                "ADD_CRITICAL_RECORD",
+                &data,
+                gas_limit,
+                gas_price,
+            );
+            let (public_key, signature) = sign_from_wallet(&from_wallet, &message)?;
             let body = serde_json::json!({
-                "type": "critical",
-                "from": resolve_addr(from),
-                "to": resolve_addr(from),
+                "type": "ADD_CRITICAL_RECORD",
+                "from": from_addr,
+                "to": from_wallet.address,
                 "amount_proton": "1",
-                "data": { "record": record, "detail": detail },
-                "gasPrice": 1_000_000_000u64,
+                "data_hex": hex::encode(data),
+                "network": cli.network,
+                "chain_id": chain_id,
+                "consensus_type": "PBFT",
+                "nonce": nonce,
+                "public_key": public_key,
+                "signature": signature,
+                "gas_limit": gas_limit,
+                "gas_price": gas_price,
             });
             let out = e.submit_tx(&body).await?;
             let hash = out
@@ -699,10 +920,10 @@ async fn main() -> Result<()> {
             let urls = [
                 (
                     "bootstrap",
-                    config::node_url("boot", cli.boot_url.as_deref()),
+                    config::node_url_for(&cli.network, "boot", cli.boot_url.as_deref()),
                 ),
-                ("dpos01", config::node_url("dpos", None)),
-                ("pbft01", config::node_url("pbft", None)),
+                ("dpos01", config::node_url_for(&cli.network, "dpos", None)),
+                ("pbft01", config::node_url_for(&cli.network, "pbft", None)),
             ];
             let mut rows = Vec::new();
             for (name, url) in urls {
@@ -810,6 +1031,9 @@ async fn node_cmd(cli: &Cli, op: &NodeOp, out_json: bool) -> Result<()> {
             genesis_dpos,
             genesis_pbft,
         } => {
+            if mode == "all" && (node_id.is_some() || validator_address.is_some()) {
+                anyhow::bail!("--node-id/--validator-address apply to one role; start that role separately so each validator keeps its own identity");
+            }
             let params = node::StartParams {
                 network: cli.network.clone(),
                 node_id: node_id.clone(),
@@ -822,20 +1046,79 @@ async fn node_cmd(cli: &Cli, op: &NodeOp, out_json: bool) -> Result<()> {
                 genesis_dpos: genesis_dpos.clone(),
                 genesis_pbft: genesis_pbft.clone(),
             };
-            for m in modes(mode)? {
-                match ns.start(m, &params).await {
+            let selected = modes(mode)?;
+            let all_mode = mode == "all";
+            let all_bootstrap_id = ns.boot_id.clone();
+            let all_bootstrap_p2p = params
+                .p2p_port
+                .unwrap_or_else(|| node::Mode::Bootstrap.p2p_port_for(&cli.network));
+            let all_bootstrap_http = params
+                .port
+                .unwrap_or_else(|| node::Mode::Bootstrap.http_port_for(&cli.network));
+            let mut failures = Vec::new();
+            let mut started = Vec::new();
+            for (index, m) in selected.into_iter().enumerate() {
+                let mut per_node = params.clone();
+                if all_mode {
+                    let offset = (index as u16) * 10;
+                    if let Some(base) = params.port {
+                        per_node.port = Some(base.checked_add(offset).ok_or_else(|| {
+                            anyhow::anyhow!("HTTP port override overflows for mode all")
+                        })?);
+                    }
+                    if let Some(base) = params.p2p_port {
+                        per_node.p2p_port = Some(base.checked_add(offset).ok_or_else(|| {
+                            anyhow::anyhow!("P2P port override overflows for mode all")
+                        })?);
+                    }
+                    if let Some(base) = params.udp_port {
+                        per_node.udp_port = Some(base.checked_add(offset).ok_or_else(|| {
+                            anyhow::anyhow!("UDP port override overflows for mode all")
+                        })?);
+                    }
+                    if let Some(root) = &params.data_dir {
+                        per_node.data_dir = Some(root.join(m.name()));
+                    }
+                    if m != node::Mode::Bootstrap && params.bootstrap_nodes.is_none() {
+                        let bootstrap_id = all_bootstrap_id
+                            .as_deref()
+                            .ok_or_else(|| anyhow::anyhow!("bootstrap identity unavailable"))?;
+                        per_node.bootstrap_nodes = Some(format!(
+                            "enode://{bootstrap_id}@{}:{all_bootstrap_p2p}?http_port={all_bootstrap_http}",
+                            ns.lan_ip
+                        ));
+                    }
+                }
+                match ns.start(m, &per_node).await {
                     Ok(pid) => {
-                        if !j(&serde_json::json!({"node": m.name(), "pid": pid})) {
+                        started.push(serde_json::json!({"node": m.name(), "pid": pid}));
+                        if !out_json {
                             output::ok(&format!(
                                 "{} started (pid {pid}, :{}) [{}]",
                                 m.name(),
-                                params.port.unwrap_or_else(|| m.http_port()),
-                                params.network
+                                per_node
+                                    .port
+                                    .unwrap_or_else(|| m.http_port_for(&cli.network)),
+                                per_node.network
                             ));
                         }
                     }
-                    Err(e) => output::info(&format!("{}: {e}", m.name())),
+                    Err(e) => {
+                        failures.push((m.name().to_string(), e.to_string()));
+                    }
                 }
+            }
+            if out_json {
+                output::json(
+                    &serde_json::json!({"ok": failures.is_empty(), "started": started, "failures": failures}),
+                );
+            } else {
+                for (name, error) in &failures {
+                    output::info(&format!("{name}: {error}"));
+                }
+            }
+            if !failures.is_empty() {
+                anyhow::bail!("{} node(s) failed to start", failures.len());
             }
         }
         NodeOp::Stop { mode } => {
@@ -860,9 +1143,14 @@ async fn node_cmd(cli: &Cli, op: &NodeOp, out_json: bool) -> Result<()> {
                 pbft_h: String,
             }
             let mut rows = Vec::new();
-            for m in node::Mode::all() {
+            let status_modes = if cli.network == "mainnet" {
+                vec![node::Mode::Dpos, node::Mode::Pbft]
+            } else {
+                node::Mode::all().to_vec()
+            };
+            for m in status_modes {
                 let alive = ns.pid(m).map(node::process_alive_pub);
-                let url = format!("http://localhost:{}", m.http_port());
+                let url = format!("http://127.0.0.1:{}", ns.http_port(m));
                 let eng = Engine::new(&url);
                 let (health, hd, hp) =
                     tokio::join!(eng.health(), eng.height("DPOS"), eng.height("PBFT"));
@@ -881,8 +1169,16 @@ async fn node_cmd(cli: &Cli, op: &NodeOp, out_json: bool) -> Result<()> {
                     pbft_h: hp.map(|h| h.to_string()).unwrap_or_else(|_| "-".into()),
                 });
             }
-            if !j(&serde_json::json!({"ok": true})) {
+            let healthy = rows
+                .iter()
+                .all(|r| r.process == "running" && r.health == "200");
+            if !j(
+                &serde_json::json!({"ok": healthy, "nodes": rows.iter().map(|r| serde_json::json!({"node": r.node, "process": r.process, "health": r.health, "dpos_height": r.dpos_h, "pbft_height": r.pbft_h})).collect::<Vec<_>>()}),
+            ) {
                 println!("{}", tabled::Table::new(rows));
+            }
+            if !healthy {
+                anyhow::bail!("one or more local nodes are stopped or unhealthy");
             }
             // stake locks of genesis validators (testnet bootstrap view;
             // mainnet has no genesis file — section skipped)
@@ -967,8 +1263,35 @@ async fn wallet_cmd(cli: &Cli, op: &WalletOp, out_json: bool) -> Result<()> {
                 output::info("Saved to keystore. Guard the seed: it signs for this address.");
             }
         }
-        WalletOp::Import { key, name } => {
-            let km = wallet_crypto::key_from_any_hex(key)?;
+        WalletOp::Import {
+            key,
+            key_file,
+            name,
+        } => {
+            let mut raw_key = zeroize::Zeroizing::new(if let Some(key) = key {
+                eprintln!("warning: --key exposes the secret in shell history and process listings; use --key-file");
+                key.clone()
+            } else if let Some(file) = key_file {
+                if file == "-" {
+                    use std::io::Read;
+                    if std::io::stdin().is_terminal() {
+                        rpassword::prompt_password("Private key: ")?
+                    } else {
+                        let mut value = String::new();
+                        std::io::stdin().read_to_string(&mut value)?;
+                        value.trim().to_string()
+                    }
+                } else {
+                    std::fs::read_to_string(file)
+                        .with_context(|| format!("cannot read key file {file}"))?
+                        .trim()
+                        .to_string()
+                }
+            } else {
+                rpassword::prompt_password("Private key: ")?
+            });
+            let km = wallet_crypto::key_from_any_hex(&raw_key)?;
+            raw_key.zeroize();
             let addr = wallet_crypto::address_for_key(&km)?;
             let pubb = wallet_crypto::public_bytes_for_key(&km)?;
             let (fmt, hexmat) = match &km {
@@ -1058,22 +1381,8 @@ async fn wallet_cmd(cli: &Cli, op: &WalletOp, out_json: bool) -> Result<()> {
             }
         }
         WalletOp::Lock => {
-            eprint!("Contraseña para el store cifrado (mínimo 8): ");
-            std::io::Write::flush(&mut std::io::stderr()).ok();
-            let mut pass = String::new();
-            std::io::stdin().read_line(&mut pass)?;
-            let pass = pass.trim();
-            if pass.len() < 8 {
-                anyhow::bail!("contraseña demasiado corta (mínimo 8)");
-            }
-            eprint!("Repite la contraseña: ");
-            std::io::Write::flush(&mut std::io::stderr()).ok();
-            let mut pass2 = String::new();
-            std::io::stdin().read_line(&mut pass2)?;
-            if pass != pass2.trim() {
-                anyhow::bail!("las contraseñas no coinciden — nada fue cifrado");
-            }
-            let n = store_encrypted::lock(pass)?;
+            let pass = store_encrypted::ask_new_store_password()?;
+            let n = store_encrypted::lock(&pass)?;
             if !j(&serde_json::json!({"locked": true, "wallets": n})) {
                 output::ok(&format!("store cifrado: {n} wallets → wallets.json.enc (plaintext sobreescrito y borrado)"));
                 output::info("Los comandos pedirán esta contraseña (o exportar KDC_STORE_PASS para scripts).");
@@ -1083,29 +1392,32 @@ async fn wallet_cmd(cli: &Cli, op: &WalletOp, out_json: bool) -> Result<()> {
             let pass = store_encrypted::ask_store_password()?;
             let n = store_encrypted::unlock(&pass)?;
             if !j(&serde_json::json!({"locked": false, "wallets": n})) {
-                output::ok(&format!("store descifrado: {n} wallets → wallets.json (plaintext)"));
+                output::ok(&format!(
+                    "store descifrado: {n} wallets → wallets.json (plaintext)"
+                ));
                 output::info("⚠️  wallets.json está ahora en claro: recuérdalo y vuelve a lock cuando termines.");
             }
         }
         WalletOp::Export { name, out } => {
             // wallet export: cifrado con contraseña por stdin (nunca argv/echo)
-            let w = store_encrypted::find_any(&name).map_err(|_| anyhow::anyhow!("wallet '{name}' no encontrada en keystore"))?;
+            let w = store_encrypted::find_any(&name)
+                .map_err(|_| anyhow::anyhow!("wallet '{name}' no encontrada en keystore"))?;
             if w.key_format != "seed" {
                 anyhow::bail!("export solo soporta wallets formato seed (la de '{name}' es {}); conviértela primero", w.key_format);
             }
-            eprint!("Contraseña de cifrado (keystore del inversor): ");
-            std::io::Write::flush(&mut std::io::stderr()).ok();
-            let mut pass = String::new();
-            std::io::stdin().read_line(&mut pass)?;
-            let pass = pass.trim();
+            let pass = store_encrypted::ask_new_store_password()?;
             if pass.len() < 8 {
                 anyhow::bail!("contraseña demasiado corta (mínimo 8 caracteres)");
             }
             let seed_bytes = hex::decode(&w.key_hex)?;
-            let seed: [u8; 32] = seed_bytes.as_slice().try_into()
+            let seed: [u8; 32] = seed_bytes
+                .as_slice()
+                .try_into()
                 .map_err(|_| anyhow::anyhow!("seed de {} no es de 32 bytes", w.name))?;
-            let ks = keystore::encrypt_seed(&seed, &w.name, &w.address, &w.public_key, pass)?;
-            let out = out.clone().unwrap_or_else(|| format!("{}.keystore.json", w.name));
+            let ks = keystore::encrypt_seed(&seed, &w.name, &w.address, &w.public_key, &pass)?;
+            let out = out
+                .clone()
+                .unwrap_or_else(|| format!("{}.keystore.json", w.name));
             std::fs::write(&out, serde_json::to_vec_pretty(&ks)?)?;
             if !j(&serde_json::json!({"exported": out, "address": w.address})) {
                 output::ok(&format!("keystore exportado: {out}"));
@@ -1119,12 +1431,12 @@ async fn wallet_cmd(cli: &Cli, op: &WalletOp, out_json: bool) -> Result<()> {
                 .with_context(|| format!("formato keystore inválido en {file}"))?;
             eprint!("Contraseña del keystore: ");
             std::io::Write::flush(&mut std::io::stderr()).ok();
-            let mut pass = String::new();
-            std::io::stdin().read_line(&mut pass)?;
-            let pass = pass.trim();
-            let seed = keystore::decrypt_seed(&ks, pass)?;
+            let pass = store_encrypted::ask_store_password()?;
+            let seed = keystore::decrypt_seed(&ks, &pass)?;
             // Verificación criptográfica: la seed DERIVA el address del archivo
-            let seed_arr: [u8; 32] = seed.as_ref().try_into()
+            let seed_arr: [u8; 32] = seed
+                .as_ref()
+                .try_into()
                 .map_err(|_| anyhow::anyhow!("longitud de seed inválida"))?;
             let derived = wallet_crypto::address_for_seed(&seed_arr);
             if !derived.eq_ignore_ascii_case(&ks.address) {
@@ -1141,7 +1453,9 @@ async fn wallet_cmd(cli: &Cli, op: &WalletOp, out_json: bool) -> Result<()> {
             store_encrypted::add_any(rec.clone())?;
             if !j(&serde_json::json!({"imported": rec.address, "name": rec.name})) {
                 output::ok(&format!("wallet importada: {} ({})", rec.name, rec.address));
-                output::info("Verificada: la seed deriva exactamente el address del archivo (QSH_KDC-ADDR).");
+                output::info(
+                    "Verificada: la seed deriva exactamente el address del archivo (QSH_KDC-ADDR).",
+                );
             }
         }
         WalletOp::History { address } => {
@@ -1151,8 +1465,8 @@ async fn wallet_cmd(cli: &Cli, op: &WalletOp, out_json: bool) -> Result<()> {
             let mut movs = Vec::new();
             for chain in ["DPOS", "PBFT"] {
                 let url = match chain {
-                    "PBFT" => config::node_url("pbft", None),
-                    _ => config::node_url("boot", cli.boot_url.as_deref()),
+                    "PBFT" => config::node_url_for(&cli.network, "pbft", None),
+                    _ => config::node_url_for(&cli.network, "boot", cli.boot_url.as_deref()),
                 };
                 let eng = Engine::new(&url);
                 let (blocks, _) = eng.blocks(chain, 300, 0).await?;
@@ -1254,8 +1568,8 @@ async fn chain_cmd(cli: &Cli, op: &ChainOp, out_json: bool) -> Result<()> {
     };
     let eng_for = |chain: &str| {
         Engine::new(&match chain {
-            "PBFT" => config::node_url("pbft", None),
-            _ => config::node_url("boot", cli.boot_url.as_deref()),
+            "PBFT" => config::node_url_for(&cli.network, "pbft", None),
+            _ => config::node_url_for(&cli.network, "boot", cli.boot_url.as_deref()),
         })
     };
     match op {
@@ -1386,8 +1700,11 @@ async fn tx_cmd(cli: &Cli, hash: &str, watch: bool, out_json: bool) -> Result<()
     }
     let check = || async {
         for (chain, url) in [
-            ("DPOS", config::node_url("boot", cli.boot_url.as_deref())),
-            ("PBFT", config::node_url("pbft", None)),
+            (
+                "DPOS",
+                config::node_url_for(&cli.network, "boot", cli.boot_url.as_deref()),
+            ),
+            ("PBFT", config::node_url_for(&cli.network, "pbft", None)),
         ] {
             let eng = Engine::new(&url);
             if let Some(hit) = find(&eng, chain, hash).await? {

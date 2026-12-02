@@ -1,15 +1,6 @@
-# Release: every push to master builds kdc for Linux + Windows and
-# creates/updates the GitHub Release for the Cargo.toml version.
-# No binaries are ever committed, no manual tagging needed.
-#
-#   git push origin master
-#   → prep (read version) → linux + windows builds → Release vX.Y.Z
-#      with kdc-linux-amd64 + kdc-windows-x86_64-vX.Y.Z.zip
-#
-# New version = bump `version` in Cargo.toml and push. Re pushing the
-# same version just refreshes that release's assets (tag is moved to
-# the latest commit). Manual re-run: Actions → release → Run workflow.
-
+# Build and publish kdc for Linux and Windows from the current Cargo version.
+# Version tags are immutable: a release is published only when its tag is new
+# or already points at the commit being built (for a safe workflow retry).
 name: release
 
 on:
@@ -20,20 +11,43 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: kdc-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   prep:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.v.outputs.version }}
-      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
-      - id: v
+        with:
+          fetch-depth: 0
+      - id: version
+        shell: bash
         run: |
-          VER="$(grep '^version' Cargo.toml | head -n 1 | cut -d'"' -f2)"
-          [ -n "$VER" ] || { echo "no version in Cargo.toml"; exit 1; }
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ -z "$version" ]]; then
+            echo "Could not read package version from Cargo.toml" >&2
+            exit 1
+          fi
+          tag="v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          # Never move an existing version tag. A retry is allowed only when
+          # the remote tag already resolves to the exact commit being built.
+          remote_tag="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk '{ if (index($2, "^{}") > 0) peeled=$1; else direct=$1 } END { if (peeled != "") print peeled; else print direct }')"
+          if [[ -z "$remote_tag" || "$remote_tag" == "$GITHUB_SHA" ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Version tag $tag already points to $remote_tag; leaving the existing release untouched."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
 
   linux:
     needs: prep
@@ -41,13 +55,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Offline tests (unit + CLI, no node)
+      - name: CLI tests
         run: |
-          cargo test --locked --lib 2>&1 | tail -n 1
-          cargo test --locked --test cli 2>&1 | tail -n 1
+          cargo test --locked --lib
+          cargo test --locked --test cli
       - name: Build release binary
         run: cargo build --locked --release
-      - name: Stage asset
+      - name: Stage Linux asset
         run: |
           mkdir -p dist
           cp target/release/kdc dist/kdc-linux-amd64
@@ -72,15 +86,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y llvm clang
-          # cc-rs looks for unversioned `llvm-lib` on PATH; Ubuntu ships
-          # version-suffixed binaries (/usr/bin/llvm-lib-18)
           BIN="$(ls /usr/bin/llvm-lib-* 2>/dev/null | sort -V | tail -n 1)"
           [ -n "$BIN" ] || { echo "llvm-lib not found after apt install llvm"; exit 1; }
           sudo ln -sf "$BIN" /usr/local/bin/llvm-lib
           llvm-lib --version 2>/dev/null | head -n 1 || true
       - name: Build Windows x86_64 (MSVC, rustls — no OpenSSL)
         run: cargo xwin build --locked --release --target x86_64-pc-windows-msvc
-      - name: Stage zip (kdc.exe + README.md)
+      - name: Stage Windows archive
         run: |
           VER="${{ needs.prep.outputs.version }}"
           DIST="kdc-windows-x86_64-v$VER"
@@ -90,29 +102,54 @@ jobs:
           cp README.md "$DIST/"
           (cd "$DIST" && sha256sum kdc.exe README.md > SHA256SUMS.txt)
           zip -r -q "$DIST.zip" "$DIST"
-          ls -la "$DIST.zip"
+          test -s "$DIST.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: kdc-windows-zip
           path: kdc-windows-x86_64-*.zip
 
   release:
+    if: needs.prep.outputs.publish == 'true'
     needs: [prep, linux, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Move version tag to this commit
-        run: |
-          git tag -f "${{ needs.prep.outputs.tag }}"
-          git push -f origin "${{ needs.prep.outputs.tag }}"
       - uses: actions/download-artifact@v4
         with:
-          path: dist
+          path: downloaded
+      - name: Assemble assets and checksum manifest
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp downloaded/kdc-linux-amd64/kdc-linux-amd64 dist/
+          cp downloaded/kdc-windows-zip/kdc-windows-x86_64-*.zip dist/
+          (cd dist && sha256sum kdc-linux-amd64 kdc-windows-x86_64-*.zip > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - name: Create version tag without moving an existing tag
+        env:
+          TAG: ${{ needs.prep.outputs.tag }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            git fetch --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+            existing="$(git rev-parse "$TAG^{commit}")"
+            if [[ "$existing" != "$COMMIT" ]]; then
+              echo "Refusing to move $TAG from $existing to $COMMIT" >&2
+              exit 1
+            fi
+          else
+            git tag "$TAG" "$COMMIT"
+            git push origin "$TAG"
+          fi
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prep.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: |
-            dist/kdc-linux-amd64/kdc-linux-amd64
-            dist/kdc-windows-zip/kdc-windows-x86_64-*.zip
+            dist/kdc-linux-amd64
+            dist/kdc-windows-x86_64-*.zip
+            dist/SHA256SUMS.txt
           generate_release_notes: true
+          overwrite_files: true

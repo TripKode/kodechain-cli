@@ -46,8 +46,16 @@ fn svc_validator(
     let (http, p2p) = ports(role, i);
     let consensus = role.to_uppercase();
     let dockerfile = if spec.prebuilt {
-        if role == "dpos" { "Dockerfile.prebuilt.dpos" } else { "Dockerfile.prebuilt.pbft" }
-    } else if role == "dpos" { "Dockerfile.dpos" } else { "Dockerfile.pbft" };
+        if role == "dpos" {
+            "Dockerfile.prebuilt.dpos"
+        } else {
+            "Dockerfile.prebuilt.pbft"
+        }
+    } else if role == "dpos" {
+        "Dockerfile.dpos"
+    } else {
+        "Dockerfile.pbft"
+    };
     out.push_str(&format!(
         r#"  {name}:
     build:
@@ -117,12 +125,14 @@ pub fn render(spec: &ComposeSpec, bootstrap_id: Option<&str>) -> Result<String> 
         if spec.network == "mainnet" && !spec.with_bootstrap {
             anyhow::bail!("mainnet only renders a bootstrap with --with-bootstrap");
         }
-        let id = bootstrap_id.ok_or_else(|| anyhow::anyhow!("testnet needs the faucet wallet (genesis)"))?;
+        let id = bootstrap_id
+            .ok_or_else(|| anyhow::anyhow!("testnet needs the faucet wallet (genesis)"))?;
         // Testnet exige faucet (fail-fast); mainnet NO tiene faucet.
         let faucet_env = if spec.network == "mainnet" {
             String::new()
         } else {
-            "      FAUCET_PRIVATE_KEY: ${FAUCET_PRIVATE_KEY:?define FAUCET_PRIVATE_KEY}\n".to_string()
+            "      FAUCET_PRIVATE_KEY: ${FAUCET_PRIVATE_KEY:?define FAUCET_PRIVATE_KEY}\n"
+                .to_string()
         };
         let (http, p2p) = ports("bootstrap", 0);
         boot_enode = format!("enode://{id}@bootstrap:{p2p}?http_port={http}");
@@ -159,7 +169,11 @@ pub fn render(spec: &ComposeSpec, bootstrap_id: Option<&str>) -> Result<String> 
 
 "#,
             context = spec.context,
-            bootstrap_dockerfile = if spec.prebuilt { "Dockerfile.prebuilt.bootstrap" } else { "Dockerfile.bootstrap" },
+            bootstrap_dockerfile = if spec.prebuilt {
+                "Dockerfile.prebuilt.bootstrap"
+            } else {
+                "Dockerfile.bootstrap"
+            },
             http = http,
             p2p = p2p,
             network = spec.network,
@@ -252,7 +266,10 @@ mod tests {
         for svc in ["bootstrap:", "dpos-1:", "dpos-2:", "pbft-1:"] {
             assert!(yml.contains(svc), "missing {svc}");
         }
-        assert!(!yml.contains("dpos01") && !yml.contains("pbft01"), "no fixed names");
+        assert!(
+            !yml.contains("dpos01") && !yml.contains("pbft01"),
+            "no fixed names"
+        );
         // bootstrap enode uses service DNS + canonical ports
         assert!(yml.contains("enode://0xboot@bootstrap:30403?http_port=8084"));
         // fail-fast secrets
@@ -261,11 +278,20 @@ mod tests {
 
     #[test]
     fn mainnet_with_bootstrap_renders_operator_topology() {
-        let s = ComposeSpec { with_bootstrap: true, ..spec(1, 1, "mainnet") };
+        let s = ComposeSpec {
+            with_bootstrap: true,
+            ..spec(1, 1, "mainnet")
+        };
         let yml = render(&s, Some("0xboot")).unwrap();
         assert!(yml.contains("bootstrap:"), "debe renderizar bootstrap");
-        assert!(yml.contains("depends_on:"), "validadores esperan al bootstrap");
-        assert!(yml.contains("bootstrap_data:"), "volumen bootstrap presente");
+        assert!(
+            yml.contains("depends_on:"),
+            "validadores esperan al bootstrap"
+        );
+        assert!(
+            yml.contains("bootstrap_data:"),
+            "volumen bootstrap presente"
+        );
         assert!(!yml.contains("FAUCET_PRIVATE_KEY"), "mainnet sin faucet");
         assert!(yml.contains("enode://0xboot@bootstrap:30403?http_port=8084"));
         // guard: mainnet+with_bootstrap sin bootstrap-nodes externos es válido
@@ -276,7 +302,10 @@ mod tests {
     fn mainnet_without_flag_still_has_no_bootstrap() {
         // El guard se mantiene: sin --with-bootstrap NI --bootstrap-nodes,
         // mainnet se niega (terceros deben apuntar al bootstrap del protocolo).
-        let s = ComposeSpec { bootstrap_nodes: None, ..spec(1, 0, "mainnet") };
+        let s = ComposeSpec {
+            bootstrap_nodes: None,
+            ..spec(1, 0, "mainnet")
+        };
         assert!(render(&s, None).is_err());
     }
 
@@ -287,7 +316,10 @@ mod tests {
         assert!(!yml.contains("depends_on:"));
         assert!(yml.contains("enode://0xboot@1.2.3.4:30403?http_port=8084"));
         assert!(render(
-            &ComposeSpec { bootstrap_nodes: None, ..spec(1, 0, "mainnet") },
+            &ComposeSpec {
+                bootstrap_nodes: None,
+                ..spec(1, 0, "mainnet")
+            },
             None
         )
         .is_err());
