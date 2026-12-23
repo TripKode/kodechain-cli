@@ -60,6 +60,8 @@ struct SyncResponse {
     #[serde(default)]
     is_synced: bool,
     #[serde(default)]
+    is_really_synced: bool,
+    #[serde(default)]
     sync_status: serde_json::Value,
 }
 
@@ -217,6 +219,9 @@ pub async fn monitor_until_synced(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("UNKNOWN");
             if sync.is_synced {
+                if !sync.is_really_synced {
+                    bail!("engine reports is_synced without a verified common peer hash; refusing SYNCED state");
+                }
                 if sync.last_block_hash.is_empty() || sync.state_root.is_empty() {
                     bail!("engine claims sync complete but did not provide a block hash and state root");
                 }
@@ -290,6 +295,79 @@ fn emit(events: &EventSender, operation_id: Uuid, phase: Phase, message: impl In
 mod tests {
     use super::*;
     use crate::events::event_channel;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn fake_observer_api() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                loop {
+                    let Ok(read) = stream.read(&mut buffer).await else {
+                        break;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/api/node/health" => "{}",
+                    "/api/p2p/authenticated-peers" => "{\"authenticated_peer_count\":1}",
+                    "/api/sync/status" => {
+                        "{\"chain_length\":8,\"last_block_hash\":\"abc\",\"state_root\":\"root\",\"is_synced\":true,\"is_really_synced\":false,\"sync_status\":{\"state\":\"COMPLETE\"}}"
+                    }
+                    "/api/node/identity" => {
+                        "{\"identity\":{\"role\":\"observer\",\"network_id\":\"testnet\",\"chain_id\":\"1\"},\"genesis_hash\":\"abc\",\"consensus_type\":\"DPOS\"}"
+                    }
+                    _ => "{}",
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{address}"), task)
+    }
+
+    #[tokio::test]
+    async fn refuses_complete_without_engine_common_hash_proof() {
+        let (api_url, server) = fake_observer_api().await;
+        let (sender, mut receiver) = event_channel();
+        let result = monitor_until_synced(
+            &api_url,
+            ObserverConsensus::Dpos,
+            None,
+            &sender,
+            &CancellationToken::new(),
+        )
+        .await;
+        server.abort();
+        let error = result.expect_err("unverified sync must never reach SYNCED");
+        assert!(error.to_string().contains("verified common peer hash"));
+        while let Ok(event) = receiver.try_recv() {
+            assert_ne!(event.phase, Phase::Synced);
+        }
+    }
 
     #[tokio::test]
     async fn live_observer_monitor_reaches_synced_when_api_is_supplied() {
