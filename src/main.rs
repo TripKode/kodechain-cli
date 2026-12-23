@@ -1,6 +1,11 @@
 //! kdc — KodeChain testnet CLI.
 //! Run `kdc manual` for the built-in manual, `kdc <cmd> --help` per command.
 
+use kdc_control::compose::ObserverConsensus;
+use kdc_control::events::{event_channel, OperationEvent, Phase};
+use kdc_control::install::{docker_platform, InstallRequest};
+use kdc_control::monitor::install_and_monitor;
+use kdc_control::seeds::fetch_verified_manifest_monotonic;
 use kodechain_cli::amount;
 use kodechain_cli::client;
 use kodechain_cli::compose;
@@ -15,6 +20,7 @@ use kodechain_cli::store;
 use kodechain_cli::store_encrypted;
 use kodechain_cli::transaction;
 use kodechain_cli::wallet_crypto;
+use tokio_util::sync::CancellationToken;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -47,6 +53,9 @@ struct Cli {
         env = "KODECHAIN_NETWORK"
     )]
     network: String,
+    /// Stream progress events as versioned JSON Lines (stdout only).
+    #[arg(long, global = true)]
+    events_jsonl: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -166,6 +175,33 @@ enum Cmd {
         /// Destination dir for the binary (default: engine dir)
         #[arg(long)]
         dest: Option<String>,
+    },
+    /// Install and monitor a Docker-isolated observer using a signed seed manifest.
+    InstallObserver {
+        #[arg(long, default_value = "dpos")]
+        consensus: String,
+        #[arg(long, env = "KDC_SEED_MANIFEST_URL")]
+        manifest_url: Option<String>,
+        #[arg(long, env = "KDC_SEED_TRUST_KEY_HEX")]
+        trust_root_key_hex: Option<String>,
+        /// Required for isolated localnet only; mainnet/testnet digests come from the signed manifest.
+        #[arg(long)]
+        local_image_digest: Option<String>,
+        /// Pinned enode seeds for localnet only.
+        #[arg(long, value_delimiter = ',')]
+        local_seeds: Vec<String>,
+        #[arg(long)]
+        data_dir: Option<String>,
+        #[arg(long)]
+        project_dir: Option<String>,
+        #[arg(long, default_value_t = 18082)]
+        api_port: u16,
+        #[arg(long, default_value = "4g")]
+        memory: String,
+        #[arg(long, default_value_t = 2.0)]
+        cpus: f32,
+        #[arg(long, default_value_t = 20)]
+        minimum_free_disk_gib: u64,
     },
     /// Environment check: binary, ports, genesis, data dirs, nodes
     Doctor,
@@ -557,6 +593,151 @@ async fn main() -> Result<()> {
             let v = setup::binary_version(&dest).await?;
             if !j(&serde_json::json!({"binary": dest.display().to_string(), "version": v})) {
                 output::ok(&format!("engine ready: {} ({})", dest.display(), v));
+            }
+        }
+        Cmd::InstallObserver {
+            consensus,
+            manifest_url,
+            trust_root_key_hex,
+            local_image_digest,
+            local_seeds,
+            data_dir,
+            project_dir,
+            api_port,
+            memory,
+            cpus,
+            minimum_free_disk_gib,
+        } => {
+            let consensus = match consensus.to_ascii_lowercase().as_str() {
+                "dpos" => ObserverConsensus::Dpos,
+                "pbft" => ObserverConsensus::Pbft,
+                _ => anyhow::bail!("consensus must be dpos or pbft"),
+            };
+            let home = config::home_dir()?;
+            let name = consensus.name().to_ascii_lowercase();
+            let data_dir = data_dir
+                .clone()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| home.join("data").join(&cli.network).join(&name));
+            let project_dir = project_dir
+                .clone()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    home.join("observers")
+                        .join(format!("{}-{name}", cli.network))
+                });
+            let request = InstallRequest {
+                network: cli.network.clone(),
+                consensus,
+                image_digest: String::new(),
+                data_dir,
+                project_dir,
+                seeds: Vec::new(),
+                expected_identity: None,
+                host_api_port: *api_port,
+                memory_limit: memory.clone(),
+                cpu_limit: *cpus,
+                minimum_free_disk_bytes: minimum_free_disk_gib.saturating_mul(1024 * 1024 * 1024),
+                minimum_memory_bytes: 4 * 1024 * 1024 * 1024,
+            };
+            let (sender, mut receiver) = event_channel();
+            let cancellation = CancellationToken::new();
+            let task_cancellation = cancellation.clone();
+            let is_localnet = cli.network == "localnet";
+            let manifest_url = manifest_url.clone();
+            let trust_root_key_hex = trust_root_key_hex.clone();
+            let local_image_digest = local_image_digest.clone();
+            let local_seeds = local_seeds.clone();
+            let task_sender = sender.clone();
+            let task = tokio::spawn(async move {
+                let prepare_result = async {
+                    let mut request = request;
+                    if is_localnet {
+                        request.image_digest = local_image_digest.ok_or_else(|| {
+                            anyhow::anyhow!("localnet requires --local-image-digest")
+                        })?;
+                        request.seeds = local_seeds;
+                    } else {
+                        let url = manifest_url.ok_or_else(|| {
+                            anyhow::anyhow!("mainnet/testnet requires --manifest-url or KDC_SEED_MANIFEST_URL")
+                        })?;
+                        let trusted_key = trust_root_key_hex.ok_or_else(|| {
+                            anyhow::anyhow!("missing KDC_SEED_TRUST_KEY_HEX pinned release trust root")
+                        })?;
+                        let _ = task_sender.send(OperationEvent::new(
+                            uuid::Uuid::new_v4(),
+                            Phase::FetchingSeedManifest,
+                            "fetching and verifying signed network manifest",
+                        ));
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_secs();
+                        let version_store = config::home_dir()?.join("manifest-versions.json");
+                        let manifest = tokio::select! {
+                            result = fetch_verified_manifest_monotonic(&url, &trusted_key, now, &version_store) => result?,
+                            _ = task_cancellation.cancelled() => anyhow::bail!("operation cancelled while fetching the signed manifest"),
+                        };
+                        let platform = docker_platform().await?;
+                        request.image_digest = manifest.image_for(&platform)?.to_owned();
+                        let chain = manifest.chain_for(&request.network, request.consensus.name())?;
+                        request.expected_identity = Some(chain.clone());
+                        request.minimum_memory_bytes = chain.resources.minimum_memory_bytes;
+                        request.minimum_free_disk_bytes = request
+                            .minimum_free_disk_bytes
+                            .max(chain.resources.minimum_free_disk_bytes);
+                        request.seeds = manifest
+                            .seeds_for(&request.network, request.consensus.name())?
+                            .iter()
+                            .map(|seed| seed.enode.clone())
+                            .collect();
+                    }
+                    Ok::<_, anyhow::Error>(request)
+                }
+                .await;
+
+                let result = match prepare_result {
+                    Ok(request) => {
+                        install_and_monitor(&request, &task_sender, &task_cancellation).await
+                    }
+                    Err(error) => {
+                        let phase = if task_cancellation.is_cancelled() {
+                            Phase::Cancelled
+                        } else {
+                            Phase::Failed
+                        };
+                        let _ = task_sender.send(OperationEvent::new(
+                            uuid::Uuid::new_v4(),
+                            phase,
+                            format!("observer installation preflight failed: {error}"),
+                        ));
+                        Err(error)
+                    }
+                };
+                result
+            });
+            drop(sender);
+            let mut interrupted = false;
+            loop {
+                tokio::select! {
+                    event = receiver.recv() => match event {
+                        Some(event) if cli.events_jsonl => println!("{}", serde_json::to_string(&event)?),
+                        Some(_) => {},
+                        None => break,
+                    },
+                    _ = tokio::signal::ctrl_c(), if !interrupted => {
+                        cancellation.cancel();
+                        interrupted = true;
+                        if !cli.events_jsonl {
+                            output::info("cancellation requested; stopping the observer cleanly");
+                        }
+                    }
+                }
+            }
+            let result = task.await??;
+            if !cli.events_jsonl {
+                j(&serde_json::json!({"synced":true,"network":cli.network,"consensus":consensus.name(),"api_url":result.api_url,"image_digest":result.image_digest,"project_dir":result.project_dir}))
+                    .then_some(())
+                    .unwrap_or_else(|| output::ok(&format!("observer installed and synchronized at {}", result.api_url)));
             }
         }
         Cmd::Doctor => {

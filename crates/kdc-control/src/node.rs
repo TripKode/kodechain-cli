@@ -703,6 +703,7 @@ fn libc_kill(_pid: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
 fn stop_with_fallback(
     pid: u32,
     graceful_sent: bool,
@@ -721,6 +722,7 @@ fn stop_with_fallback(
     anyhow::bail!("node process {pid} did not exit after graceful and forced stop")
 }
 
+#[cfg(any(windows, test))]
 fn wait_for_exit(
     pid: u32,
     timeout: std::time::Duration,

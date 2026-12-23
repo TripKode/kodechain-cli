@@ -1,0 +1,21 @@
+[package]
+name = "kodechain-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native Rust desktop observer installer for KodeChain"
+
+[[bin]]
+name = "kodechain-desktop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+dirs = "5"
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+ed25519-dalek = "2"
+hex = "0.4"
+kdc-control = { path = "../../crates/kdc-control" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+uuid = { version = "1", features = ["v4"] }

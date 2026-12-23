@@ -7,6 +7,239 @@
 //! unless addresses are provided.
 
 use anyhow::Result;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObserverConsensus {
+    Dpos,
+    Pbft,
+}
+
+impl ObserverConsensus {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Dpos => "DPOS",
+            Self::Pbft => "PBFT",
+        }
+    }
+
+    pub fn api_port(self) -> u16 {
+        match self {
+            Self::Dpos => 8082,
+            Self::Pbft => 8081,
+        }
+    }
+
+    pub fn p2p_port(self) -> u16 {
+        match self {
+            Self::Dpos => 30404,
+            Self::Pbft => 30505,
+        }
+    }
+}
+
+/// Render a single, outbound-only observer. RPC is bound to host loopback and
+/// P2P is not published on the host. The node can dial its pinned seeds.
+pub fn render_observer_compose(
+    network: &str,
+    consensus: ObserverConsensus,
+    image: &str,
+    data_dir: &Path,
+    seeds: &[String],
+    expected_identity: Option<&crate::seeds::ChainSeeds>,
+    host_api_port: u16,
+    memory_limit: &str,
+    cpu_limit: f32,
+) -> Result<String> {
+    if !matches!(network, "mainnet" | "testnet" | "localnet") {
+        anyhow::bail!("network must be mainnet, testnet, or localnet");
+    }
+    if !image.contains("@sha256:")
+        || image
+            .rsplit_once("@sha256:")
+            .is_none_or(|(_, d)| d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        anyhow::bail!("OCI image must be pinned by a full sha256 digest");
+    }
+    if seeds.is_empty() || seeds.iter().any(|seed| !seed.starts_with("enode://")) {
+        anyhow::bail!("observer requires at least one PeerID-pinned enode seed");
+    }
+    if host_api_port == 0 || cpu_limit <= 0.0 || !cpu_limit.is_finite() {
+        anyhow::bail!("API port and CPU limit must be valid positive values");
+    }
+    if memory_limit.trim().is_empty() {
+        anyhow::bail!("a measured container memory limit is required");
+    }
+
+    let path = data_dir
+        .canonicalize()
+        .or_else(|_| std::fs::create_dir_all(data_dir).and_then(|_| data_dir.canonicalize()))?;
+    let source = path.to_string_lossy().replace('\\', "/");
+    let api = consensus.api_port();
+    let p2p = consensus.p2p_port();
+    let name = consensus.name().to_ascii_lowercase();
+    let node_id = observer_node_id(&source);
+    let seed_list = seeds.join(",");
+    let image = yaml_quote(image)?;
+    let source = yaml_quote(&source)?;
+    let network = yaml_quote(network)?;
+    let consensus_value = yaml_quote(consensus.name())?;
+    let seed_list = yaml_quote(&seed_list)?;
+    let memory_limit = yaml_quote(memory_limit)?;
+    let network_identity = yaml_quote(
+        expected_identity
+            .map(|identity| identity.network_id.as_str())
+            .unwrap_or("KDC_NETWORK_1"),
+    )?;
+    let chain_identity = yaml_quote(
+        expected_identity
+            .map(|identity| identity.chain_id.as_str())
+            .unwrap_or("KDC_CHAIN_1"),
+    )?;
+
+    Ok(format!(
+        r#"services:
+  {name}-observer:
+    image: {image}
+    container_name: kodechain-{name}-observer
+    user: "${{KDC_CONTAINER_UID:-1000}}:${{KDC_CONTAINER_GID:-1000}}"
+    command:
+      - "--network={network_arg}"
+      - "-node_id={node_id}"
+      - "-consensus_type={consensus_arg}"
+      - "-port={api}"
+      - "-p2p_port={p2p}"
+      - "-udp_port={p2p}"
+      - "-data_dir=/app/data"
+    environment:
+      KODECHAIN_NODE_ROLE: observer
+      KODECHAIN_P2P_ROLE: observer
+      KODECHAIN_P2P_NETWORK_ID: {network_identity}
+      KODECHAIN_P2P_CHAIN_ID: {chain_identity}
+      KODECHAIN_SYNC_TRANSPORT: p2p-only
+      KODECHAIN_P2P_SEEDS: {seeds}
+      API_PORT: "{api}"
+      P2P_PORT: "{p2p}"
+      NETWORK: {network}
+      CONSENSUS_TYPE: {consensus}
+      DATA_DIR: /app/data
+    ports:
+      - "127.0.0.1:{host_api}:{api}"
+    volumes:
+      - type: bind
+        source: {source}
+        target: /app/data
+    mem_limit: {memory_limit}
+    cpus: {cpu_limit}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+"#,
+        name = name,
+        image = image,
+        network = network,
+        network_arg = network_name(&network),
+        consensus = consensus_value,
+        consensus_arg = consensus.name(),
+        node_id = node_id,
+        api = api,
+        p2p = p2p,
+        seeds = seed_list,
+        network_identity = network_identity,
+        chain_identity = chain_identity,
+        host_api = host_api_port,
+        source = source,
+        memory_limit = memory_limit,
+        cpu_limit = cpu_limit,
+    ))
+}
+
+fn network_name(quoted: &str) -> &str {
+    quoted.trim_matches('"')
+}
+
+fn observer_node_id(data_dir: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(data_dir.as_bytes());
+    format!("0x{}", hex::encode(&digest[..20]))
+}
+
+fn yaml_quote(value: &str) -> Result<String> {
+    Ok(serde_json::to_string(value)?)
+}
+
+#[cfg(test)]
+mod observer_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn observer_compose_is_loopback_p2p_only_and_digest_pinned() {
+        let dir = tempdir().unwrap();
+        let identity = crate::seeds::ChainSeeds {
+            network_id: "KDC_TESTNET_1".into(),
+            chain_id: "KDC_TESTNET_DPOS_1001".into(),
+            genesis_hash: "a".repeat(64),
+            seeds: Vec::new(),
+            resources: crate::seeds::ResourceRequirements {
+                minimum_memory_bytes: 4 * 1024 * 1024 * 1024,
+                recommended_memory_bytes: 6 * 1024 * 1024 * 1024,
+                minimum_free_disk_bytes: 20 * 1024 * 1024 * 1024,
+            },
+        };
+        let output = render_observer_compose(
+            "testnet",
+            ObserverConsensus::Dpos,
+            "ghcr.io/tripkode/kodechain-engine:1.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            dir.path(),
+            &["enode://abcdef@seed.example:30404".into()],
+            Some(&identity),
+            18082,
+            "4g",
+            2.0,
+        )
+        .unwrap();
+        assert!(output.contains("127.0.0.1:18082:8082"));
+        assert!(!output.contains("30404:30404"));
+        assert!(output.contains("KODECHAIN_P2P_ROLE: observer"));
+        assert!(output.contains("KODECHAIN_NODE_ROLE: observer"));
+        assert!(output.contains("KODECHAIN_P2P_NETWORK_ID: \"KDC_TESTNET_1\""));
+        assert!(output.contains("KODECHAIN_P2P_CHAIN_ID: \"KDC_TESTNET_DPOS_1001\""));
+        assert!(output.contains("KODECHAIN_SYNC_TRANSPORT: p2p-only"));
+        assert!(output.contains("@sha256:"));
+    }
+
+    #[test]
+    fn rejects_unpinned_image_and_missing_seeds() {
+        let dir = tempdir().unwrap();
+        assert!(render_observer_compose(
+            "testnet",
+            ObserverConsensus::Pbft,
+            "latest",
+            dir.path(),
+            &["enode://id@host:1".into()],
+            None,
+            18081,
+            "4g",
+            2.0
+        )
+        .is_err());
+        assert!(render_observer_compose(
+            "testnet",
+            ObserverConsensus::Pbft,
+            "repo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            dir.path(),
+            &[],
+            None,
+            18081,
+            "4g",
+            2.0
+        )
+        .is_err());
+    }
+}
 
 /// Canonical ports for the FIRST node of each role; subsequent nodes shift
 /// by +10/+10 to stay clear of every other role range.
@@ -63,9 +296,7 @@ fn svc_validator(
       dockerfile: {dockerfile}
     container_name: kodechain-{name}
     ports:
-      - "{http}:{http}"
-      - "{p2p}:{p2p}"
-      - "{p2p}:{p2p}/udp"
+      - "127.0.0.1:{http}:{http}"
     environment:
       NETWORK: {network}
       NODE_ID: {addr}
@@ -143,9 +374,7 @@ pub fn render(spec: &ComposeSpec, bootstrap_id: Option<&str>) -> Result<String> 
       dockerfile: {bootstrap_dockerfile}
     container_name: kodechain-bootstrap
     ports:
-      - "{http}:{http}"
-      - "{p2p}:{p2p}"
-      - "{p2p}:{p2p}/udp"
+      - "127.0.0.1:{http}:{http}"
     environment:
       NETWORK: {network}
       NODE_ID: {id}
@@ -272,6 +501,11 @@ mod tests {
         );
         // bootstrap enode uses service DNS + canonical ports
         assert!(yml.contains("enode://0xboot@bootstrap:30403?http_port=8084"));
+        assert!(yml.contains("127.0.0.1:8084:8084"));
+        assert!(yml.contains("127.0.0.1:8082:8082"));
+        assert!(!yml.contains("30403:30403"));
+        assert!(!yml.contains("30404:30404"));
+        assert!(!yml.contains("30505:30505"));
         // fail-fast secrets
         assert!(yml.contains("FAUCET_PRIVATE_KEY:?"));
     }

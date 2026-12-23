@@ -5,13 +5,19 @@ edition = "2021"
 description = "kdc — CLI for KodeChain networks: run nodes, manage wallets, submit transactions (post-quantum: QSH + ML-DSA-65)"
 license = "MIT"
 
+[workspace]
+members = ["crates/kdc-control", "apps/kodechain-desktop"]
+resolver = "2"
+
 [[bin]]
 name = "kdc"
 path = "src/main.rs"
 
 [dependencies]
+kdc-control = { path = "crates/kdc-control" }
 clap = { version = "4", features = ["derive", "wrap_help", "env"] }
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,6 +34,7 @@ libc = "0.2.189"
 sha3 = "0.10.8"
 sha2 = "0.10"
 rpassword = "7"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 assert_cmd = "2"

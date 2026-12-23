@@ -108,6 +108,48 @@ kdc manual                  # built-in manual, no network needed
 Keystore names resolve anywhere an address is accepted
 (`faucet`, `transfer --from/--to`, `balance`, `history`).
 
+## Native observer installer
+
+`kodechain-desktop` is a native Rust/egui app with no WebView or Node runtime.
+It uses the same `kdc-control` crate as the CLI and runs the Go node in a
+separate Docker container. The default role is always `observer`; it never
+creates validator keys or submits stake. Mainnet and testnet installation
+requires an HTTPS signed seed manifest, the public trust key pinned into the
+release, and a digest-pinned OCI image. Localnet accepts explicit local seeds
+and an image digest.
+
+The installer binds its API to `127.0.0.1`, keeps node data in a persistent host
+directory, uses `KODECHAIN_SYNC_TRANSPORT=p2p-only`, and checks network/chain/
+genesis identity, observer role, authenticated P2P peers and sync status. For
+localnet, enter the fixture's IDs and genesis SHA-256 explicitly; the installer
+does not rewrite canonical genesis files.
+`container_started` and `synced` are separate states. RAM, CPU and disk are
+checked before image pull.
+
+To open the desktop app in read-only monitor mode for an observer already
+running on this PC, set `KDC_OBSERVER_API` to its loopback API. This does not
+create or restart a container:
+
+```powershell
+$env:KDC_OBSERVER_API = "http://127.0.0.1:28082"
+cargo run --locked -p kodechain-desktop
+```
+
+The app displays `SYNCED` only after process health, an authenticated peer,
+observer identity and completed catch-up have all been checked. Non-loopback
+HTTP monitor URLs are rejected; use HTTPS for a remote read-only API.
+
+```powershell
+$env:KDC_SEED_MANIFEST_URL = "https://seed.example/kodechain/manifest.json"
+$env:KDC_SEED_TRUST_KEY_HEX = "<32-byte release-pinned Ed25519 public key>"
+kdc --network testnet --events-jsonl install-observer --consensus dpos
+```
+
+The signed manifest is provisioned by the network operator. Its private signing
+root stays with the operator, never in the app or repository. See
+[`docs/Operations/desktop-observer.md`](docs/Operations/desktop-observer.md) for
+the manifest schema and `kdc-seed-manifest sign|verify` workflow.
+
 ## Commands
 
 | Command | What it does |
