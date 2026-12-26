@@ -52,6 +52,19 @@ pub struct SignedSeedManifest {
 
 impl SignedSeedManifest {
     pub fn verify(&self, trusted_key: &VerifyingKey, now_unix: u64) -> Result<SeedManifest> {
+        let (manifest, _) = self.verify_with_grace(trusted_key, now_unix, false)?;
+        Ok(manifest)
+    }
+
+    /// Verify signature and manifest structure. `allow_expired_cached` must ONLY
+    /// be true when reading back a previously validated local cache after all
+    /// mirrors fail; newly fetched manifests always require strict validity.
+    pub fn verify_with_grace(
+        &self,
+        trusted_key: &VerifyingKey,
+        now_unix: u64,
+        allow_expired_cached: bool,
+    ) -> Result<(SeedManifest, bool)> {
         let payload = base64::engine::general_purpose::STANDARD
             .decode(&self.payload)
             .context("seed manifest payload is not valid base64")?;
@@ -65,13 +78,18 @@ impl SignedSeedManifest {
             .context("seed manifest signature does not match the pinned trust root")?;
         let manifest: SeedManifest = serde_json::from_slice(&payload)
             .context("signed seed manifest payload is not valid JSON")?;
-        manifest.validate(now_unix)?;
-        Ok(manifest)
+        let expired_grace = manifest.validate_with_grace(now_unix, allow_expired_cached)?;
+        Ok((manifest, expired_grace))
     }
 }
 
 impl SeedManifest {
     pub fn validate(&self, now_unix: u64) -> Result<()> {
+        let _ = self.validate_with_grace(now_unix, false)?;
+        Ok(())
+    }
+
+    pub fn validate_with_grace(&self, now_unix: u64, allow_expired_cached: bool) -> Result<bool> {
         const MAX_MANIFEST_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
         const FUTURE_CLOCK_SKEW_SECONDS: u64 = 5 * 60;
         if self.schema_version != 1 {
@@ -79,10 +97,13 @@ impl SeedManifest {
         }
         if self.version == 0
             || self.issued_at_unix > now_unix.saturating_add(FUTURE_CLOCK_SKEW_SECONDS)
-            || self.expires_at_unix <= now_unix
             || self.expires_at_unix <= self.issued_at_unix
             || self.expires_at_unix - self.issued_at_unix > MAX_MANIFEST_TTL_SECONDS
         {
+            bail!("seed manifest is not currently valid");
+        }
+        let expired = self.expires_at_unix <= now_unix;
+        if expired && !allow_expired_cached {
             bail!("seed manifest is not currently valid");
         }
         if self.networks.is_empty() {
@@ -112,7 +133,7 @@ impl SeedManifest {
                 }
             }
         }
-        Ok(())
+        Ok(expired)
     }
 
     pub fn seeds_for(&self, network: &str, consensus: &str) -> Result<&[Seed]> {
@@ -235,18 +256,47 @@ pub async fn fetch_signed_manifest(url: &str) -> Result<SignedSeedManifest> {
     Ok(response.json().await?)
 }
 
-pub async fn fetch_verified_manifest(
-    url: &str,
-    trusted_key_hex: &str,
-    now_unix: u64,
-) -> Result<SeedManifest> {
+#[derive(Debug, Clone)]
+pub struct ManifestResolution {
+    pub manifest: SeedManifest,
+    pub from_cache: bool,
+    pub expired_grace: bool,
+    pub source: String,
+}
+
+pub fn parse_trusted_key(trusted_key_hex: &str) -> Result<VerifyingKey> {
     let key_bytes =
         hex::decode(trusted_key_hex.trim()).context("trusted manifest key is not valid hex")?;
     let key_array: [u8; 32] = key_bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("trusted manifest key must be exactly 32 bytes"))?;
-    let trusted_key =
-        VerifyingKey::from_bytes(&key_array).context("trusted manifest key is invalid")?;
+    VerifyingKey::from_bytes(&key_array).context("trusted manifest key is invalid")
+}
+
+pub fn parse_manifest_mirrors(urls_csv: &str) -> Result<Vec<String>> {
+    let mirrors: Vec<String> = urls_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if mirrors.is_empty() {
+        bail!("seed manifest URL list is empty");
+    }
+    for url in &mirrors {
+        if !url.starts_with("https://") {
+            bail!("seed manifest mirror must use HTTPS: {url}");
+        }
+    }
+    Ok(mirrors)
+}
+
+pub async fn fetch_verified_manifest(
+    url: &str,
+    trusted_key_hex: &str,
+    now_unix: u64,
+) -> Result<SeedManifest> {
+    let trusted_key = parse_trusted_key(trusted_key_hex)?;
     fetch_signed_manifest(url)
         .await?
         .verify(&trusted_key, now_unix)
@@ -260,18 +310,121 @@ pub async fn fetch_verified_manifest_monotonic(
     now_unix: u64,
     version_store: &std::path::Path,
 ) -> Result<SeedManifest> {
-    let key_bytes =
-        hex::decode(trusted_key_hex.trim()).context("trusted manifest key is not valid hex")?;
-    let key_array: [u8; 32] = key_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("trusted manifest key must be exactly 32 bytes"))?;
-    let trusted_key =
-        VerifyingKey::from_bytes(&key_array).context("trusted manifest key is invalid")?;
+    let trusted_key = parse_trusted_key(trusted_key_hex)?;
     let manifest = fetch_signed_manifest(url)
         .await?
         .verify(&trusted_key, now_unix)?;
     record_monotonic_version(&manifest, &trusted_key, version_store)?;
     Ok(manifest)
+}
+
+/// Try HTTPS mirrors in order; only persist a strictly verified, non-rollback
+/// signed manifest to `cache_path`. If every mirror fails, fall back to the
+/// previously validated local cache (allowing expired grace with a flag).
+pub async fn fetch_verified_manifest_with_mirrors_and_cache(
+    urls_csv: &str,
+    trusted_key_hex: &str,
+    now_unix: u64,
+    version_store: &std::path::Path,
+    cache_path: &std::path::Path,
+) -> Result<ManifestResolution> {
+    let trusted_key = parse_trusted_key(trusted_key_hex)?;
+    let mirrors = parse_manifest_mirrors(urls_csv)?;
+    let mut errors = Vec::new();
+    for mirror in &mirrors {
+        match fetch_signed_manifest(mirror).await {
+            Ok(signed) => match resolve_and_cache_signed_manifest(
+                &signed,
+                &trusted_key,
+                now_unix,
+                version_store,
+                cache_path,
+            ) {
+                Ok(manifest) => {
+                    return Ok(ManifestResolution {
+                        manifest,
+                        from_cache: false,
+                        expired_grace: false,
+                        source: mirror.clone(),
+                    });
+                }
+                Err(err) => errors.push(format!("{mirror}: {err}")),
+            },
+            Err(err) => errors.push(format!("{mirror}: {err}")),
+        }
+    }
+
+    load_verified_cached_manifest(&trusted_key, now_unix, version_store, cache_path)
+        .with_context(|| format!("all seed manifest mirrors failed ({})", errors.join("; ")))
+}
+
+pub fn load_verified_cached_manifest(
+    trusted_key: &VerifyingKey,
+    now_unix: u64,
+    version_store: &std::path::Path,
+    cache_path: &std::path::Path,
+) -> Result<ManifestResolution> {
+    if !cache_path.is_file() {
+        bail!("no verified local seed manifest cache exists");
+    }
+    let cached: SignedSeedManifest = serde_json::from_slice(&std::fs::read(cache_path)?)
+        .context("cached signed seed manifest is unreadable")?;
+    let (manifest, expired_grace) = cached.verify_with_grace(trusted_key, now_unix, true)?;
+    ensure_non_rollback(&manifest, trusted_key, version_store)?;
+    Ok(ManifestResolution {
+        manifest,
+        from_cache: true,
+        expired_grace,
+        source: cache_path.display().to_string(),
+    })
+}
+
+fn resolve_and_cache_signed_manifest(
+    signed: &SignedSeedManifest,
+    trusted_key: &VerifyingKey,
+    now_unix: u64,
+    version_store: &std::path::Path,
+    cache_path: &std::path::Path,
+) -> Result<SeedManifest> {
+    let manifest = signed.verify(trusted_key, now_unix)?;
+    record_monotonic_version(&manifest, trusted_key, version_store)?;
+    write_atomic_json(cache_path, signed)?;
+    Ok(manifest)
+}
+
+fn ensure_non_rollback(
+    manifest: &SeedManifest,
+    trusted_key: &VerifyingKey,
+    version_store: &std::path::Path,
+) -> Result<()> {
+    use sha2::Digest;
+    if !version_store.is_file() {
+        return Ok(());
+    }
+    let key_id = hex::encode(sha2::Sha256::digest(trusted_key.as_bytes()));
+    let versions: std::collections::BTreeMap<String, u64> =
+        serde_json::from_slice(&std::fs::read(version_store)?)?;
+    if versions
+        .get(&key_id)
+        .is_some_and(|previous| manifest.version < *previous)
+    {
+        bail!("signed seed manifest rollback detected");
+    }
+    Ok(())
+}
+
+fn write_atomic_json<T: Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .context("manifest cache path has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    let temporary = path.with_extension("json.tmp");
+    let mut file = std::fs::File::create(&temporary)?;
+    file.write_all(&serde_json::to_vec_pretty(value)?)?;
+    file.sync_all()?;
+    std::fs::rename(temporary, path)?;
+    Ok(())
 }
 
 fn record_monotonic_version(
@@ -425,5 +578,86 @@ mod tests {
         assert_eq!(profile.genesis_hash, "a".repeat(64));
         assert!(local_chain_profile("", "DPOS_CHAIN", &"a".repeat(64)).is_err());
         assert!(local_chain_profile("LOCAL_NET", "DPOS_CHAIN", "deadbeef").is_err());
+    }
+
+    #[test]
+    fn parses_multiple_https_mirrors_and_rejects_http() {
+        let mirrors = parse_manifest_mirrors(
+            " https://mirror1.example/m.json , , https://mirror2.example/m.json ",
+        )
+        .unwrap();
+        assert_eq!(
+            mirrors,
+            vec![
+                "https://mirror1.example/m.json".to_owned(),
+                "https://mirror2.example/m.json".to_owned()
+            ]
+        );
+        assert!(parse_manifest_mirrors("https://ok.example/m.json,http://bad.example/m.json").is_err());
+        assert!(parse_manifest_mirrors(" , ").is_err());
+    }
+
+    #[test]
+    fn atomic_cache_rejects_bad_manifest_and_allows_expired_grace_only_from_cache() {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let version_store = dir.path().join("versions.json");
+        let cache_path = dir.path().join("seed-manifest.cache.json");
+
+        let mut expired = manifest();
+        expired.version = 1;
+        let payload = serde_json::to_vec(&expired).unwrap();
+        let signed_expired = SignedSeedManifest {
+            payload: base64::engine::general_purpose::STANDARD.encode(&payload),
+            signature: base64::engine::general_purpose::STANDARD
+                .encode(key.sign(&payload).to_bytes()),
+        };
+
+        // Newly fetched expired manifest must be rejected strictly and must NOT poison cache.
+        assert!(resolve_and_cache_signed_manifest(
+            &signed_expired,
+            &key.verifying_key(),
+            999,
+            &version_store,
+            &cache_path,
+        )
+        .is_err());
+        assert!(!cache_path.exists());
+
+        // Valid manifest at t=200 is cached atomically, then remains usable in grace mode at t=999.
+        let mut fresh = manifest();
+        fresh.version = 2;
+        let fresh_payload = serde_json::to_vec(&fresh).unwrap();
+        let signed_fresh = SignedSeedManifest {
+            payload: base64::engine::general_purpose::STANDARD.encode(&fresh_payload),
+            signature: base64::engine::general_purpose::STANDARD
+                .encode(key.sign(&fresh_payload).to_bytes()),
+        };
+        let resolved = resolve_and_cache_signed_manifest(
+            &signed_fresh,
+            &key.verifying_key(),
+            200,
+            &version_store,
+            &cache_path,
+        )
+        .unwrap();
+        assert_eq!(resolved.version, 2);
+        assert!(cache_path.is_file());
+
+        let cached =
+            load_verified_cached_manifest(&key.verifying_key(), 999, &version_store, &cache_path)
+                .unwrap();
+        assert!(cached.from_cache);
+        assert!(cached.expired_grace);
+        assert_eq!(cached.manifest.version, 2);
+
+        // Even cached manifests cannot roll back if version_store recorded a higher version.
+        let mut newer = manifest();
+        newer.version = 3;
+        record_monotonic_version(&newer, &key.verifying_key(), &version_store).unwrap();
+        assert!(
+            load_verified_cached_manifest(&key.verifying_key(), 999, &version_store, &cache_path)
+                .is_err()
+        );
     }
 }

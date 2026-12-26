@@ -3,7 +3,9 @@ use kdc_control::compose::ObserverConsensus;
 use kdc_control::events::{EventReceiver, OperationEvent, Phase};
 use kdc_control::install::{docker_platform, InstallRequest};
 use kdc_control::monitor::install_and_monitor;
-use kdc_control::seeds::{fetch_verified_manifest_monotonic, local_chain_profile};
+use kdc_control::seeds::{
+    fetch_verified_manifest_with_mirrors_and_cache, local_chain_profile, parse_manifest_mirrors,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
@@ -265,17 +267,27 @@ impl DesktopApp {
                         Phase::FetchingSeedManifest,
                         "fetching signed network and image manifest",
                     ));
-                    if !manifest_url.starts_with("https://") {
-                        anyhow::bail!("mainnet/testnet manifest URL must use HTTPS");
-                    }
+                    let _ = parse_manifest_mirrors(&manifest_url)?;
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)?
                         .as_secs();
                     let version_store = dirs_path().join("KodeChain/manifest-versions.json");
-                    let manifest = tokio::select! {
-                        result = fetch_verified_manifest_monotonic(&manifest_url, &trust_root_hex, now, &version_store) => result?,
+                    let cache_path = dirs_path().join("KodeChain/seed-manifest.cache.json");
+                    let resolution = tokio::select! {
+                        result = fetch_verified_manifest_with_mirrors_and_cache(&manifest_url, &trust_root_hex, now, &version_store, &cache_path) => result?,
                         _ = cancellation_for_task.cancelled() => anyhow::bail!("installation cancelled while fetching the signed manifest"),
                     };
+                    if resolution.from_cache {
+                        let _ = sender_for_task.send(OperationEvent::new(
+                            Uuid::new_v4(),
+                            Phase::FetchingSeedManifest,
+                            format!(
+                                "degraded: mirrors unavailable; using verified local manifest cache (expired_grace={})",
+                                resolution.expired_grace
+                            ),
+                        ));
+                    }
+                    let manifest = resolution.manifest;
                     let platform = docker_platform().await?;
                     request.image_digest = manifest.image_for(&platform)?.to_owned();
                     let chain_profile =
