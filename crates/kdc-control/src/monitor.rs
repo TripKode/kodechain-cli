@@ -105,6 +105,7 @@ pub async fn monitor_until_synced(
     let mut reported_healthy = false;
     let mut reported_peer = false;
     let mut attempts = 0u32;
+    let mut api_unreachable_attempts = 0u32;
     loop {
         attempts = attempts.saturating_add(1);
         match client
@@ -113,6 +114,7 @@ pub async fn monitor_until_synced(
             .await
         {
             Ok(response) if response.status().is_success() => {
+                api_unreachable_attempts = 0;
                 if !reported_healthy {
                     emit(
                         events,
@@ -124,12 +126,20 @@ pub async fn monitor_until_synced(
                 }
             }
             _ => {
-                emit(
-                    events,
-                    operation_id,
-                    Phase::StartingContainer,
-                    "waiting for node API readiness",
-                );
+                api_unreachable_attempts = api_unreachable_attempts.saturating_add(1);
+                let message = if api_unreachable_attempts == 3
+                    || (api_unreachable_attempts > 3 && api_unreachable_attempts % 10 == 0)
+                {
+                    match crate::install::inspect_observer_container(consensus).await {
+                        Ok(status) if status.running && status.healthy => {
+                            "host port-forward to observer is unreachable while container is running and healthy; recreate container (preserving DataDir) to restore loopback API"
+                        }
+                        _ => "waiting for node API readiness",
+                    }
+                } else {
+                    "waiting for node API readiness"
+                };
+                emit(events, operation_id, Phase::StartingContainer, message);
                 wait_or_cancel(Duration::from_secs(2), cancellation).await?;
                 continue;
             }

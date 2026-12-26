@@ -135,6 +135,16 @@ pub fn render_observer_compose(
       - no-new-privileges:true
     cap_drop:
       - ALL
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:{api}/api/node/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     restart: unless-stopped
 "#,
         name = name,
@@ -209,6 +219,9 @@ mod observer_tests {
         assert!(output.contains("KODECHAIN_P2P_CHAIN_ID: \"KDC_TESTNET_DPOS_1001\""));
         assert!(output.contains("KODECHAIN_SYNC_TRANSPORT: p2p-only"));
         assert!(output.contains("@sha256:"));
+        assert!(output.contains("healthcheck:"));
+        assert!(output.contains("max-size: \"20m\""));
+        assert!(output.contains("max-file: \"5\""));
     }
 
     #[test]

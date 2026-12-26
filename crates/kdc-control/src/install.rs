@@ -378,6 +378,54 @@ pub async fn remove_container_preserve_data(project_dir: &Path) -> Result<()> {
     .await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerHealthStatus {
+    pub running: bool,
+    pub healthy: bool,
+    pub raw_status: String,
+}
+
+/// Inspects the local observer container so callers can distinguish a dropped
+/// Docker Desktop host port-forward from an actual node process crash.
+pub async fn inspect_observer_container(
+    consensus: ObserverConsensus,
+) -> Result<ContainerHealthStatus> {
+    let name = format!("kodechain-{}-observer", consensus.name().to_ascii_lowercase());
+    let raw = command_output(
+        "docker",
+        &[
+            "inspect",
+            "--format",
+            "{{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
+            &name,
+        ],
+    )
+    .await?;
+    let mut parts = raw.split_whitespace();
+    let running = parts.next() == Some("true");
+    let health = parts.next().unwrap_or("none");
+    Ok(ContainerHealthStatus {
+        running,
+        healthy: health == "healthy",
+        raw_status: raw,
+    })
+}
+
+/// Recreates the observer container from its existing compose.yaml to restore a
+/// dropped host loopback port-forward without removing the bind-mounted DataDir.
+pub async fn recreate_observer_port_forward(project_dir: &Path) -> Result<()> {
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    run_compose(
+        project_dir,
+        &["up", "-d", "--no-build", "--force-recreate"],
+        &events,
+        Uuid::nil(),
+        Phase::StartingContainer,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
 fn validate_request(request: &InstallRequest) -> Result<()> {
     if !matches!(request.network.as_str(), "mainnet" | "testnet" | "localnet") {
         bail!("unsupported network profile");

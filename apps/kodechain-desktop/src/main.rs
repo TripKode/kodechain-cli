@@ -390,6 +390,37 @@ impl eframe::App for DesktopApp {
             if let Some(event) = self.log.iter().rev().find(|event| event.phase == Phase::Synced) {
                 ui.colored_label(egui::Color32::LIGHT_GREEN, format!("SYNCED — {}", event.message));
             }
+            let port_forward_lost = self.log.iter().rev().any(|event| {
+                event
+                    .message
+                    .contains("host port-forward to observer is unreachable")
+            });
+            if port_forward_lost {
+                let project_dir = dirs_path()
+                    .join("KodeChain/observers")
+                    .join(self.network.value())
+                    .join(self.consensus.name().to_ascii_lowercase());
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    "Port-forward de Docker Desktop perdido tras cambio de red (el contenedor sigue vivo y healthy).",
+                );
+                if project_dir.join("compose.yaml").exists()
+                    && ui
+                        .button("Restaurar port-forward (preserva DataDir)")
+                        .clicked()
+                {
+                    let runtime = self.runtime.clone();
+                    let dir = project_dir.clone();
+                    let result = runtime.block_on(
+                        kdc_control::install::recreate_observer_port_forward(&dir),
+                    );
+                    if let Err(err) = result {
+                        self.error = Some(format!("No se pudo restaurar port-forward: {err}"));
+                    } else {
+                        self.error = None;
+                    }
+                }
+            }
             ui.separator();
 
             ui.horizontal(|ui| {
